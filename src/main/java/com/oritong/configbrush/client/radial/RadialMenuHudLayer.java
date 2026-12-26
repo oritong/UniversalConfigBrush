@@ -24,7 +24,7 @@ import java.util.Optional;
 
 /**
  * HUD layer rendering the Left-Alt 8-slot radial preset wheel.
- * Draws the current 16x16 frame from each 16x128 sprite strip at 4x (64x64) nearest-neighbor scale.
+ * Draws the current 16x16 frame from each 16x128 sprite strip at 3x (48x48) nearest-neighbor scale.
  */
 public final class RadialMenuHudLayer {
     public static final int[] SLOT_COLORS = {
@@ -128,15 +128,15 @@ public final class RadialMenuHudLayer {
 
         guiGraphics.flush();
 
-        // 2. Active animated 16x16 brush sprite from 16x128 vertical strip at crisp 4x (64x64) scale
+        // 2. Active animated 16x16 brush sprite from 16x128 vertical strip at crisp 3x (48x48) scale
         int frameIndex = computeAnimatedFrame(mc.level.getGameTime());
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
         guiGraphics.setColor(1.0F, 1.0F, 1.0F, Mth.clamp(ease, 0.0F, 1.0F));
         guiGraphics.blit(
             WHEEL_TEXTURES[selectedSlot],
-            -32, -32,
-            64, 64,
+            -24, -24,
+            48, 48,
             0.0F, frameIndex * 16.0F,
             16, 16,
             16, 128
