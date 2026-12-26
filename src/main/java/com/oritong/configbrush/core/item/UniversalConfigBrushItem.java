@@ -45,14 +45,13 @@ public class UniversalConfigBrushItem extends Item {
     }
 
     @Override
-    public InteractionResult useOn(UseOnContext context) {
+    public InteractionResult onItemUseFirst(ItemStack stack, UseOnContext context) {
         Level level = context.getLevel();
         Player player = context.getPlayer();
         if (player == null) {
             return InteractionResult.PASS;
         }
         InteractionHand hand = context.getHand();
-        ItemStack stack = context.getItemInHand();
 
         if (player.isShiftKeyDown()) {
             if (!level.isClientSide && player instanceof ServerPlayer serverPlayer) {
@@ -66,8 +65,11 @@ public class UniversalConfigBrushItem extends Item {
         BrushStorageComponent storage = BrushComponents.get(stack);
         BrushMode mode = storage.mode();
         if (mode == BrushMode.DRAG_PAINT) {
-            // Drag-paint strokes are driven by client DragPaintClientController via C2SDragPaintPacket;
-            // consume here to prevent double-applying and opening target block GUIs.
+            if (!storage.hasActiveConfig() && !level.isClientSide && player instanceof ServerPlayer serverPlayer) {
+                BrushInteractionService.get().applySingle(
+                    serverPlayer, hand, context.getClickedPos(), context.getClickedFace()
+                );
+            }
             return InteractionResult.sidedSuccess(level.isClientSide);
         }
 
@@ -83,6 +85,11 @@ public class UniversalConfigBrushItem extends Item {
             }
         }
         return InteractionResult.sidedSuccess(level.isClientSide);
+    }
+
+    @Override
+    public InteractionResult useOn(UseOnContext context) {
+        return InteractionResult.PASS;
     }
 
     @Override
