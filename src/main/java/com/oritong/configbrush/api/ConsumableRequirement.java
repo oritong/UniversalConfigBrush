@@ -107,6 +107,7 @@ public record ConsumableRequirement(
             return ItemStack.EMPTY;
         }
         ItemStack stack = new ItemStack(item, clamped);
+        stack.getItem().verifyComponentsAfterLoad(stack);
         if (requiredMeta != null && !requiredMeta.isEmpty()) {
             stack.set(DataComponents.CUSTOM_DATA, CustomData.of(requiredMeta.copy()));
         }

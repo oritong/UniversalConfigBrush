@@ -90,8 +90,11 @@ public final class EnderStorageAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Ender Storage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not an Ender Storage block");
         }
         DyeColor[] current = readColors(be);
@@ -126,8 +129,11 @@ public final class EnderStorageAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Ender Storage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not an Ender Storage block");
         }
         DyeColor[] current = readColors(be);

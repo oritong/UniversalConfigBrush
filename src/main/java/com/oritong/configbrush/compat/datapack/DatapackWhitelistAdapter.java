@@ -77,6 +77,12 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
+        // Blocks explicitly grouped under the same WhitelistRuleSpec may interoperate.
+        return true;
+    }
+
+    @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
         if (!supports(ctx) || ctx.blockEntity() == null) {
             return Optional.empty();
@@ -86,10 +92,7 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
-        if (!supports(ctx) || ctx.blockEntity() == null) {
-            return ConfigDiff.incompatible("Block does not match datapack rule " + rule.ruleId());
-        }
-        if (!id().equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data) || ctx.blockEntity() == null) {
             return ConfigDiff.incompatible("Incompatible config for rule " + rule.ruleId());
         }
 
@@ -97,6 +100,7 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
         CompoundTag currentRaw = ctx.blockEntity().saveWithoutMetadata(registries);
         CompoundTag incomingPayload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         try {
             for (String path : rule.allowedNbtPaths()) {
@@ -104,6 +108,7 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
                 if (incomingOpt.isEmpty()) {
                     continue;
                 }
+                comparedAny = true;
                 Tag sanitized = WhitelistSecurityValidator.sanitizeTag(
                     incomingOpt.get(),
                     rule.stripItemCounts(),
@@ -122,6 +127,9 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
             return ConfigDiff.incompatible("Rejected by security cap: " + ex.getMessage());
         }
 
+        if (!comparedAny) {
+            return ConfigDiff.incompatible("No matching whitelisted fields in blueprint");
+        }
         if (changes.isEmpty()) {
             return ConfigDiff.noChange("Whitelisted fields unchanged");
         }
@@ -131,10 +139,7 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
         BlockEntity be = ctx.blockEntity();
-        if (!supports(ctx) || be == null) {
-            return ApplyResult.incompatible("Block does not match datapack rule " + rule.ruleId());
-        }
-        if (!id().equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data) || be == null) {
             return ApplyResult.incompatible("Incompatible config for rule " + rule.ruleId());
         }
 
@@ -142,6 +147,17 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
         CompoundTag currentRaw = be.saveWithoutMetadata(registries);
         CompoundTag merged = currentRaw.copy();
         CompoundTag incomingPayload = data.virtualPayload();
+
+        boolean hasAnyWhitelistedField = false;
+        for (String path : rule.allowedNbtPaths()) {
+            if (NbtPathAccessor.readPath(incomingPayload, path).isPresent()) {
+                hasAnyWhitelistedField = true;
+                break;
+            }
+        }
+        if (!hasAnyWhitelistedField) {
+            return ApplyResult.incompatible("No matching whitelisted fields in blueprint");
+        }
 
         BrushConfigData previousSnapshot = captureFromBlockEntity(ctx, be).orElse(null);
 
@@ -170,6 +186,9 @@ public final class DatapackWhitelistAdapter implements IConfigAdapter {
             subset = NbtPathAccessor.extractWhitelisted(raw, rule);
         } catch (IllegalArgumentException ex) {
             ConfigBrushMod.LOGGER.warn("Rejected datapack capture for rule {} at {}: {}", rule.ruleId(), ctx.pos(), ex.getMessage());
+            return Optional.empty();
+        }
+        if (subset.isEmpty()) {
             return Optional.empty();
         }
 

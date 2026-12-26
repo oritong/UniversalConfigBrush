@@ -104,10 +104,12 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible Iron Furnaces target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not an Iron Furnaces furnace");
+        if (be == null) return ConfigDiff.incompatible("Not an Iron Furnaces furnace");
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         Object fs = ReflectiveBridge.getField(be, "furnaceSettings").orElse(null);
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString("source_facing"));
@@ -120,28 +122,42 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
                 if (raw == null) continue;
                 Direction target = options.relativeFacing() ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
                 int cur = ReflectiveBridge.asInt(ReflectiveBridge.invokeAny(fs, "get", target.ordinal()).orElse(-1), -1);
+                if (cur < 0) continue;
+                comparedAny = true;
                 int want = sides.getInt(key);
                 if (cur != want) changes.add(new ConfigDiff.DiffEntry("io." + target.getSerializedName(), String.valueOf(cur), String.valueOf(want)));
             }
-            checkSetting(fs, payload, "auto_input", 6, changes);
-            checkSetting(fs, payload, "auto_output", 7, changes);
-            checkSetting(fs, payload, "rs_mode", 8, changes);
-            checkSetting(fs, payload, "rs_com", 9, changes);
+            comparedAny |= checkSetting(fs, payload, "auto_input", 6, changes);
+            comparedAny |= checkSetting(fs, payload, "auto_output", 7, changes);
+            comparedAny |= checkSetting(fs, payload, "rs_mode", 8, changes);
+            comparedAny |= checkSetting(fs, payload, "rs_com", 9, changes);
         } else if (payload.contains("nbt_flags")) {
-            changes.add(new ConfigDiff.DiffEntry("furnace_config", "current", "blueprint"));
+            CompoundTag flags = payload.getCompound("nbt_flags");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+            for (String key : SAFE_KEYS) {
+                if (flags.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(flags.get(key))) {
+                        changes.add(new ConfigDiff.DiffEntry(key, "current", "blueprint"));
+                    }
+                }
+            }
         }
 
+        if (!comparedAny) return ConfigDiff.incompatible("Iron Furnace target has no matching config fields");
         if (changes.isEmpty()) return ConfigDiff.noChange("Iron Furnace configuration matches");
         return ConfigDiff.compatible(changes, "Iron Furnace ready (" + changes.size() + " changes)");
     }
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible Iron Furnaces target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not an Iron Furnaces furnace");
+        if (be == null) return ApplyResult.incompatible("Not an Iron Furnaces furnace");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
 
         Object fs = ReflectiveBridge.getField(be, "furnaceSettings").orElse(null);
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString("source_facing"));
@@ -156,11 +172,16 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
                 if (target == null) continue;
                 int want = sides.getInt(key);
                 int cur = ReflectiveBridge.asInt(ReflectiveBridge.invokeAny(fs, "get", target.ordinal()).orElse(-1), -1);
-                if (cur >= 0 && cur != want) {
-                    ReflectiveBridge.invokeAny(fs, "set", target.ordinal(), want);
-                    modified = true;
+                if (cur >= 0) {
+                    comparedAny = true;
+                    if (cur != want) {
+                        ReflectiveBridge.invokeAny(fs, "set", target.ordinal(), want);
+                        modified = true;
+                    }
                 }
             }
+            comparedAny |= payload.contains("auto_input") || payload.contains("auto_output")
+                || payload.contains("rs_mode") || payload.contains("rs_com");
             modified |= setSetting(fs, payload, "auto_input", 6);
             modified |= setSetting(fs, payload, "auto_output", 7);
             modified |= setSetting(fs, payload, "rs_mode", 8);
@@ -168,8 +189,14 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
         } else if (payload.contains("nbt_flags", Tag.TAG_COMPOUND)) {
             CompoundTag patch = new CompoundTag();
             CompoundTag flags = payload.getCompound("nbt_flags");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : SAFE_KEYS) {
-                if (flags.contains(key)) patch.put(key, flags.get(key).copy());
+                if (flags.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(flags.get(key))) {
+                        patch.put(key, flags.get(key).copy());
+                    }
+                }
             }
             if (!patch.isEmpty()) {
                 ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
@@ -177,17 +204,20 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny && !modified) return ApplyResult.incompatible("Iron Furnace target has no matching config fields");
         if (!modified) return ApplyResult.noChange("Iron Furnace unchanged");
         ReflectiveBridge.invoke(be, "forceUpdate");
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Iron Furnace configuration");
     }
 
-    private static void checkSetting(Object fs, CompoundTag payload, String key, int idx, List<ConfigDiff.DiffEntry> changes) {
-        if (!payload.contains(key)) return;
+    private static boolean checkSetting(Object fs, CompoundTag payload, String key, int idx, List<ConfigDiff.DiffEntry> changes) {
+        if (!payload.contains(key)) return false;
         int cur = ReflectiveBridge.asInt(ReflectiveBridge.invokeAny(fs, "get", idx).orElse(-1), -1);
+        if (cur < 0) return false;
         int want = payload.getInt(key);
         if (cur != want) changes.add(new ConfigDiff.DiffEntry(key, String.valueOf(cur), String.valueOf(want)));
+        return true;
     }
 
     private static boolean setSetting(Object fs, CompoundTag payload, String key, int idx) {

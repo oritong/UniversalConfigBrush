@@ -112,13 +112,15 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
             summary.put("settings", String.valueOf(settings.size()));
         }
 
-        Map<ResourceLocation, Integer> upgrades = readUpgrades(be);
         List<ConsumableRequirement> consumables = List.of();
-        if (!upgrades.isEmpty()) {
+        if (findUpgradeContainer(be) != null) {
+            Map<ResourceLocation, Integer> upgrades = readUpgrades(be);
             payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
-            consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
-            int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
-            summary.put("upgrades", String.valueOf(total));
+            if (!upgrades.isEmpty()) {
+                consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
+                int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
+                summary.put("upgrades", String.valueOf(total));
+            }
         }
 
         if (payload.isEmpty()) {
@@ -137,21 +139,26 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Refined Storage 2 target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a configurable Refined Storage 2 block");
         }
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains(KEY_SETTINGS)) {
             CompoundTag wantSettings = payload.getCompound(KEY_SETTINGS);
             CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : wantSettings.getAllKeys()) {
-                if (!WHITELISTED_CONFIG_KEYS.contains(key)) continue;
-                if (!curFull.contains(key) || !curFull.get(key).equals(wantSettings.get(key))) {
-                    changes.add(new ConfigDiff.DiffEntry(key, curFull.contains(key) ? "current" : "unset", "blueprint"));
+                if (!WHITELISTED_CONFIG_KEYS.contains(key) || !curFull.contains(key)) continue;
+                comparedAny = true;
+                if (!curFull.get(key).equals(wantSettings.get(key))) {
+                    changes.add(new ConfigDiff.DiffEntry(key, "current", "blueprint"));
                 }
             }
         }
@@ -159,6 +166,7 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         if (payload.contains(KEY_UPGRADES)) {
             Container upgContainer = findUpgradeContainer(be);
             if (upgContainer != null) {
+                comparedAny = true;
                 Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
                 Map<ResourceLocation, Integer> current = readUpgrades(be);
                 IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
@@ -168,6 +176,9 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.incompatible("RS2 target has no matching config fields");
+        }
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("RS2 configuration already matches");
         }
@@ -184,21 +195,29 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Refined Storage 2 target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a configurable Refined Storage 2 block");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         if (payload.contains(KEY_SETTINGS)) {
             CompoundTag patch = new CompoundTag();
             CompoundTag want = payload.getCompound(KEY_SETTINGS);
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : want.getAllKeys()) {
-                if (WHITELISTED_CONFIG_KEYS.contains(key)) {
-                    patch.put(key, want.get(key).copy());
+                if (WHITELISTED_CONFIG_KEYS.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(want.get(key))) {
+                        patch.put(key, want.get(key).copy());
+                    }
                 }
             }
             if (!patch.isEmpty()) {
@@ -207,25 +226,31 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
             }
         }
 
-        if (options.applyConsumables() && !options.dryRun() && payload.contains(KEY_UPGRADES)) {
+        if (payload.contains(KEY_UPGRADES)) {
             Container upgContainer = findUpgradeContainer(be);
             if (upgContainer != null) {
-                Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
-                Map<ResourceLocation, Integer> current = readUpgrades(be);
-                if (UpgradeSyncHelper.syncUpgrades(
-                    UPGRADE_PREFIX,
-                    desired,
-                    current,
-                    consumables,
-                    (itemId, stack) -> insertUpgrade(upgContainer, stack),
-                    (itemId, maxCount) -> extractUpgrade(upgContainer, itemId, maxCount),
-                    missing
-                )) {
-                    modified = true;
+                comparedAny = true;
+                if (options.applyConsumables() && !options.dryRun()) {
+                    Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
+                    Map<ResourceLocation, Integer> current = readUpgrades(be);
+                    if (UpgradeSyncHelper.syncUpgrades(
+                        UPGRADE_PREFIX,
+                        desired,
+                        current,
+                        consumables,
+                        (itemId, stack) -> insertUpgrade(upgContainer, stack),
+                        (itemId, maxCount) -> extractUpgrade(upgContainer, itemId, maxCount),
+                        missing
+                    )) {
+                        modified = true;
+                    }
                 }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) {
+            return ApplyResult.incompatible("RS2 target has no matching config fields");
+        }
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("RS2 configuration unchanged");
         }

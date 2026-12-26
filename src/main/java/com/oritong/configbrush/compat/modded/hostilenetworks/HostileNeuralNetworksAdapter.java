@@ -96,15 +96,20 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Hostile Neural Networks target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a Hostile Neural Networks Loot Fabricator");
         }
         CompoundTag payload = data.virtualPayload();
         CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains(KEY_SELECTIONS, Tag.TAG_COMPOUND)) {
+            comparedAny = true;
             CompoundTag wantSel = payload.getCompound(KEY_SELECTIONS);
             String curKey = cur.contains("saved_selections", Tag.TAG_COMPOUND) ? "saved_selections"
                 : cur.contains("selectedDrops", Tag.TAG_COMPOUND) ? "selectedDrops" : "savedSelections";
@@ -119,6 +124,7 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
         }
 
         if (payload.contains(KEY_CURRENT_SEL)) {
+            comparedAny = true;
             int wantIdx = payload.getInt(KEY_CURRENT_SEL);
             int curIdx = cur.contains("currentSel") ? cur.getInt("currentSel")
                 : ReflectiveBridge.asInt(ReflectiveBridge.getField(be, "currentSel").orElse(-1), -1);
@@ -127,6 +133,9 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny) {
+            return ConfigDiff.incompatible("Loot Fabricator blueprint has no recognized fields");
+        }
         if (changes.isEmpty()) {
             return ConfigDiff.noChange("Loot Fabricator selections already match");
         }
@@ -135,12 +144,18 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Hostile Neural Networks target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a Hostile Neural Networks Loot Fabricator");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_SELECTIONS, Tag.TAG_COMPOUND) && !payload.contains(KEY_CURRENT_SEL)) {
+            return ApplyResult.incompatible("Loot Fabricator blueprint has no recognized fields");
+        }
         CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
         boolean modified = false;
 

@@ -69,28 +69,13 @@ public final class GtceuModernAdapterReservation implements IConfigAdapter {
 
     @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
-        BlockEntity be = ctx.blockEntity();
-        if (!supports(ctx) || be == null) {
-            return Optional.empty();
-        }
-        CompoundTag payload = new CompoundTag();
-        ctx.targetHorizontalFacing().ifPresent(dir -> payload.putString(KEY_SOURCE_FACING, dir.getSerializedName()));
-        // Reservation skeleton: full GTCEu MetaMachine binding lives in the 1.20.1 Forge / GTCEu port module.
-        payload.putBoolean("reservation_only", true);
-        return Optional.of(new BrushConfigData(
-            BrushConfigData.CURRENT_SCHEMA_VERSION,
-            ID,
-            ctx.blockId(),
-            ctx.state().getBlock().getName().getString(),
-            payload,
-            List.of(),
-            Map.of("status", "gtceu_reserved")
-        ));
+        // Reservation skeleton: no effective config keys yet.
+        return Optional.empty();
     }
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
-        if (!supports(ctx)) {
+        if (!isCompatibleTarget(ctx, data)) {
             return ConfigDiff.incompatible("Not a GTCEu Modern MetaMachine");
         }
         return ConfigDiff.incompatible("GTCEu Modern adapter is reserved for the GTCEu/1.20.1 port");
@@ -103,7 +88,7 @@ public final class GtceuModernAdapterReservation implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
-        if (!supports(ctx)) {
+        if (!isCompatibleTarget(ctx, data)) {
             return ApplyResult.incompatible("Not a GTCEu Modern MetaMachine");
         }
         return ApplyResult.incompatible("GTCEu Modern adapter is reserved for the GTCEu/1.20.1 port");

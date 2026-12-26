@@ -95,8 +95,11 @@ public final class DimStorageAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible DimStorage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a DimStorage block");
         }
         DyeColor[] current = readColors(be);
@@ -131,8 +134,11 @@ public final class DimStorageAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible DimStorage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a DimStorage block");
         }
         DyeColor[] current = readColors(be);

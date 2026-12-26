@@ -6,7 +6,6 @@ import com.oritong.configbrush.api.BrushContext;
 import com.oritong.configbrush.api.CompatibilityStatus;
 import com.oritong.configbrush.api.ConfigAdapterRegistry;
 import com.oritong.configbrush.api.ConfigDiff;
-import com.oritong.configbrush.api.IConfigAdapter;
 import com.oritong.configbrush.core.component.BrushStorageComponent;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -20,7 +19,6 @@ import org.jetbrains.annotations.Nullable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * Client-side 3-tick cache for zero-side-effect {@link ConfigDiff} crosshair previews and
@@ -268,18 +266,8 @@ public final class ClientPreviewCache {
             extractSourceFacing(config)
         );
 
-        Optional<IConfigAdapter> adapterOpt = ConfigAdapterRegistry.get().findAdapter(baseCtx);
-        if (adapterOpt.isEmpty()) {
-            return ConfigDiff.incompatible("");
-        }
-
         ApplyOptions options = ApplyOptions.preview(applyConsumables, relativeFacing, creative, clickedFace);
-        try {
-            ConfigDiff diff = adapterOpt.get().previewDiff(baseCtx, config, options);
-            return diff == null ? ConfigDiff.incompatible("") : diff;
-        } catch (Throwable ignored) {
-            return ConfigDiff.incompatible("");
-        }
+        return ConfigAdapterRegistry.get().dispatchPreviewDiff(baseCtx, config, options, id -> false);
     }
 
     private static @Nullable Direction extractSourceFacing(BrushConfigData data) {

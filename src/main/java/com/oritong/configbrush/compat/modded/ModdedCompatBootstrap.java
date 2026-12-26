@@ -31,6 +31,7 @@ import com.oritong.configbrush.compat.modded.secondtier.OritechConfigAdapter;
 import com.oritong.configbrush.compat.modded.secondtier.PipezConfigAdapter;
 import com.oritong.configbrush.compat.modded.secondtier.PneumaticCraftConfigAdapter;
 import com.oritong.configbrush.compat.modded.secondtier.PowahConfigAdapter;
+import com.oritong.configbrush.compat.modded.sfm.SfmConfigAdapter;
 import com.oritong.configbrush.compat.modded.sophisticatedstorage.SophisticatedStorageAdapter;
 import net.neoforged.fml.ModList;
 import org.slf4j.Logger;
@@ -63,6 +64,7 @@ public final class ModdedCompatBootstrap {
 
         // ATM10 dedicated tech, automation & storage adapters (priority 1000)
         activated += tryRegister(modList, registry, "industrialforegoing", IndustrialForegoingAdapter::new);
+        activated += tryRegister(modList, registry, "sfm", SfmConfigAdapter::new);
         activated += tryRegister(modList, registry, "hostilenetworks", HostileNeuralNetworksAdapter::new);
         activated += tryRegister(modList, registry, "productivebees", ProductiveBeesAdapter::new);
         activated += tryRegister(modList, registry, "functionalstorage", FunctionalStorageAdapter::new);

@@ -76,12 +76,15 @@ public final class ModularRoutersConfigAdapter implements IConfigAdapter {
         });
         if (!extra.isEmpty()) payload.put("extra", extra);
 
-        Map<ResourceLocation, Integer> upgrades = readItemHandlerCounts(findHandler(be, "getUpgrades"));
+        IItemHandler upgradeHandler = findHandler(be, "getUpgrades");
         List<ConsumableRequirement> consumables = List.of();
-        if (!upgrades.isEmpty()) {
+        if (upgradeHandler != null) {
+            Map<ResourceLocation, Integer> upgrades = readItemHandlerCounts(upgradeHandler);
             payload.put("upgrades", UpgradeSyncHelper.saveCounts(upgrades));
-            consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
-            summary.put("upgrades", String.valueOf(upgrades.values().stream().mapToInt(Integer::intValue).sum()));
+            if (!upgrades.isEmpty()) {
+                consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
+                summary.put("upgrades", String.valueOf(upgrades.values().stream().mapToInt(Integer::intValue).sum()));
+            }
         }
 
         if (payload.isEmpty()) return Optional.empty();
@@ -98,24 +101,31 @@ public final class ModularRoutersConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible Modular Router target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not a Modular Router");
+        if (be == null) return ConfigDiff.incompatible("Not a Modular Router");
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains("redstone")) {
             Object cur = ReflectiveBridge.invoke(be, "getRedstoneBehaviour").orElse(null);
-            if (cur instanceof Enum<?> e && !e.name().equalsIgnoreCase(payload.getString("redstone"))) {
-                changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), payload.getString("redstone")));
+            if (cur instanceof Enum<?> e) {
+                comparedAny = true;
+                if (!e.name().equalsIgnoreCase(payload.getString("redstone"))) {
+                    changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), payload.getString("redstone")));
+                }
             }
         }
         if (payload.contains("eco_mode")) {
+            comparedAny = true;
             boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getEcoMode").orElse(false), false);
             boolean want = payload.getBoolean("eco_mode");
             if (cur != want) changes.add(new ConfigDiff.DiffEntry("eco_mode", String.valueOf(cur), String.valueOf(want)));
         }
-        if (payload.contains("upgrades")) {
+        if (payload.contains("upgrades") && findHandler(be, "getUpgrades") != null) {
+            comparedAny = true;
             Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound("upgrades"));
             Map<ResourceLocation, Integer> current = readItemHandlerCounts(findHandler(be, "getUpgrades"));
             UpgradeSyncHelper.appendDiffAndMissing(
@@ -123,6 +133,7 @@ public final class ModularRoutersConfigAdapter implements IConfigAdapter {
                 IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode()), changes, missing
             );
         }
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) return ConfigDiff.incompatible("Modular Router target has no matching config fields");
         if (changes.isEmpty() && missing.isEmpty()) return ConfigDiff.noChange("Modular Router matches");
         if (!missing.isEmpty()) return ConfigDiff.partial(changes, missing, "Missing Modular Router upgrades");
         return ConfigDiff.compatible(changes, "Modular Router ready (" + changes.size() + " changes)");
@@ -135,16 +146,19 @@ public final class ModularRoutersConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible Modular Router target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not a Modular Router");
+        if (be == null) return ApplyResult.incompatible("Not a Modular Router");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         if (payload.contains("redstone")) {
             Object cur = ReflectiveBridge.invoke(be, "getRedstoneBehaviour").orElse(null);
             if (cur instanceof Enum<?> e) {
+                comparedAny = true;
                 Object want = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), payload.getString("redstone")).orElse(null);
                 if (want != null && want != cur) {
                     ReflectiveBridge.invokeAny(be, "setRedstoneBehaviour", want);
@@ -153,6 +167,7 @@ public final class ModularRoutersConfigAdapter implements IConfigAdapter {
             }
         }
         if (payload.contains("eco_mode")) {
+            comparedAny = true;
             boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getEcoMode").orElse(false), false);
             boolean want = payload.getBoolean("eco_mode");
             if (cur != want) {
@@ -160,22 +175,26 @@ public final class ModularRoutersConfigAdapter implements IConfigAdapter {
                 modified = true;
             }
         }
-        if (options.applyConsumables() && !options.dryRun() && payload.contains("upgrades")) {
+        if (payload.contains("upgrades")) {
             IItemHandler handler = findHandler(be, "getUpgrades");
             if (handler != null) {
-                Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound("upgrades"));
-                Map<ResourceLocation, Integer> current = readItemHandlerCounts(handler);
-                if (UpgradeSyncHelper.syncUpgrades(
-                    UPGRADE_PREFIX, desired, current, consumables,
-                    (id, stack) -> insertHandler(handler, stack),
-                    (id, max) -> extractHandler(handler, id, max),
-                    missing
-                )) {
-                    modified = true;
+                comparedAny = true;
+                if (options.applyConsumables() && !options.dryRun()) {
+                    Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound("upgrades"));
+                    Map<ResourceLocation, Integer> current = readItemHandlerCounts(handler);
+                    if (UpgradeSyncHelper.syncUpgrades(
+                        UPGRADE_PREFIX, desired, current, consumables,
+                        (id, stack) -> insertHandler(handler, stack),
+                        (id, max) -> extractHandler(handler, id, max),
+                        missing
+                    )) {
+                        modified = true;
+                    }
                 }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) return ApplyResult.incompatible("Modular Router target has no matching config fields");
         if (!modified && missing.isEmpty()) return ApplyResult.noChange("Modular Router unchanged");
         markDirtyAndSync(ctx);
         if (!missing.isEmpty()) return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied Modular Router config (missing upgrades)");

@@ -73,31 +73,43 @@ public final class CyclopsCoreBaseAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible CyclopsCore target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not a CyclopsCore block entity");
+        if (be == null) return ConfigDiff.incompatible("Not a CyclopsCore block entity");
         CompoundTag want = data.virtualPayload();
         CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
         for (String key : want.getAllKeys()) {
-            if (!SAFE_KEYS.contains(key)) continue;
-            if (!cur.contains(key) || !cur.get(key).equals(want.get(key))) {
-                changes.add(new ConfigDiff.DiffEntry(key, cur.contains(key) ? "current" : "unset", "blueprint"));
+            if (!SAFE_KEYS.contains(key) || !cur.contains(key)) continue;
+            comparedAny = true;
+            if (!cur.get(key).equals(want.get(key))) {
+                changes.add(new ConfigDiff.DiffEntry(key, "current", "blueprint"));
             }
         }
+        if (!comparedAny) return ConfigDiff.incompatible("CyclopsCore target has no matching config fields");
         if (changes.isEmpty()) return ConfigDiff.noChange("CyclopsCore config matches");
         return ConfigDiff.compatible(changes, "CyclopsCore config ready (" + changes.size() + " changes)");
     }
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible CyclopsCore target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not a CyclopsCore block entity");
+        if (be == null) return ApplyResult.incompatible("Not a CyclopsCore block entity");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag patch = new CompoundTag();
         CompoundTag want = data.virtualPayload();
+        CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+        boolean comparedAny = false;
         for (String key : want.getAllKeys()) {
-            if (SAFE_KEYS.contains(key)) patch.put(key, want.get(key).copy());
+            if (!SAFE_KEYS.contains(key) || !cur.contains(key)) continue;
+            comparedAny = true;
+            if (!cur.get(key).equals(want.get(key))) {
+                patch.put(key, want.get(key).copy());
+            }
         }
+        if (!comparedAny) return ApplyResult.incompatible("CyclopsCore target has no matching config fields");
         if (patch.isEmpty()) return ApplyResult.noChange("CyclopsCore config unchanged");
         ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
         ReflectiveBridge.invoke(be, "sendUpdate");

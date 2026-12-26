@@ -114,26 +114,33 @@ public final class PipezConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible Pipez target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not a Pipez pipe");
+        if (be == null) return ConfigDiff.incompatible("Not a Pipez pipe");
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
         CompoundTag payload = data.virtualPayload();
+        boolean comparedAny = false;
 
         if (payload.contains("settings")) {
+            comparedAny = true;
             changes.add(new ConfigDiff.DiffEntry("pipez_config", "current", "blueprint"));
         }
-        if (options.applyConsumables() && payload.contains("upgrade_item") && ctx.clickedFace() != null) {
-            ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
-            ItemStack cur = ReflectiveBridge.invokeAny(be, "getUpgradeItem", ctx.clickedFace()).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
-            ResourceLocation curId = ReflectiveBridge.itemId(cur);
-            if (wantId != null && !wantId.equals(curId)) {
-                changes.add(new ConfigDiff.DiffEntry("upgrade", curId == null ? "none" : curId.getPath(), wantId.getPath()));
-                ConsumableRequirement req = new ConsumableRequirement(UPGRADE_SLOT, wantId, false, 1, null, true);
-                int avail = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode()).countAvailable(req);
-                if (avail < 1) missing.add(new ConfigDiff.MissingConsumable(req, avail, 1));
+        if (payload.contains("upgrade_item") && ctx.clickedFace() != null) {
+            comparedAny = true;
+            if (options.applyConsumables()) {
+                ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
+                ItemStack cur = ReflectiveBridge.invokeAny(be, "getUpgradeItem", ctx.clickedFace()).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
+                ResourceLocation curId = ReflectiveBridge.itemId(cur);
+                if (wantId != null && !wantId.equals(curId)) {
+                    changes.add(new ConfigDiff.DiffEntry("upgrade", curId == null ? "none" : curId.getPath(), wantId.getPath()));
+                    ConsumableRequirement req = new ConsumableRequirement(UPGRADE_SLOT, wantId, false, 1, null, true);
+                    int avail = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode()).countAvailable(req);
+                    if (avail < 1) missing.add(new ConfigDiff.MissingConsumable(req, avail, 1));
+                }
             }
         }
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) return ConfigDiff.incompatible("Pipez target has no matching config fields");
         if (changes.isEmpty() && missing.isEmpty()) return ConfigDiff.noChange("Pipez configuration matches");
         if (!missing.isEmpty()) return ConfigDiff.partial(changes, missing, "Missing Pipez upgrade");
         return ConfigDiff.compatible(changes, "Pipez configuration ready");
@@ -146,11 +153,13 @@ public final class PipezConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible Pipez target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not a Pipez pipe");
+        if (be == null) return ApplyResult.incompatible("Not a Pipez pipe");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         if (payload.contains("settings")) {
@@ -163,24 +172,29 @@ public final class PipezConfigAdapter implements IConfigAdapter {
                 patch.put("Side" + ctx.clickedFace().ordinal(), settings.getCompound("clicked_side_cfg").copy());
             }
             if (!patch.isEmpty()) {
+                comparedAny = true;
                 ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
                 modified = true;
             }
         }
 
-        if (options.applyConsumables() && !options.dryRun() && payload.contains("upgrade_item") && ctx.clickedFace() != null) {
-            Direction side = ctx.clickedFace();
-            ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
-            ItemStack cur = ReflectiveBridge.invokeAny(be, "getUpgradeItem", side).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
-            if (UpgradeSyncHelper.syncSingleSlot(
-                UPGRADE_SLOT, wantId, cur, consumables,
-                stack -> ReflectiveBridge.invokeAny(be, "setUpgradeItem", side, stack),
-                missing
-            )) {
-                modified = true;
+        if (payload.contains("upgrade_item") && ctx.clickedFace() != null) {
+            comparedAny = true;
+            if (options.applyConsumables() && !options.dryRun()) {
+                Direction side = ctx.clickedFace();
+                ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
+                ItemStack cur = ReflectiveBridge.invokeAny(be, "getUpgradeItem", side).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
+                if (UpgradeSyncHelper.syncSingleSlot(
+                    UPGRADE_SLOT, wantId, cur, consumables,
+                    stack -> ReflectiveBridge.invokeAny(be, "setUpgradeItem", side, stack),
+                    missing
+                )) {
+                    modified = true;
+                }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) return ApplyResult.incompatible("Pipez target has no matching config fields");
         if (!modified && missing.isEmpty()) return ApplyResult.noChange("Pipez configuration unchanged");
         markDirtyAndSync(ctx);
         if (!missing.isEmpty()) return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied Pipez config (missing upgrade)");

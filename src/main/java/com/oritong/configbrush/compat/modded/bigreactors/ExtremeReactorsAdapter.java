@@ -62,6 +62,25 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean isCompatibleTarget(BrushContext targetCtx, BrushConfigData data) {
+        if (!IConfigAdapter.super.isCompatibleTarget(targetCtx, data)) {
+            return false;
+        }
+        BlockEntity be = targetCtx.blockEntity();
+        if (be == null) {
+            return false;
+        }
+        String kind = data.virtualPayload().getString(KEY_KIND);
+        if (KIND_ROD.equals(kind)) {
+            return ReflectiveBridge.isInstance(be, CLS_CONTROL_ROD);
+        }
+        if (KIND_PORT.equals(kind)) {
+            return isIoPort(be);
+        }
+        return false;
+    }
+
+    @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
         BlockEntity be = ctx.blockEntity();
         if (be == null || !supports(ctx)) {
@@ -103,8 +122,11 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Extreme Reactors target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not an Extreme Reactors control rod or port");
         }
         CompoundTag payload = data.virtualPayload();
@@ -112,15 +134,24 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
 
         if (KIND_ROD.equals(kind) && ReflectiveBridge.isInstance(be, CLS_CONTROL_ROD)) {
+            if (!payload.contains(KEY_INSERTION)) {
+                return ConfigDiff.incompatible("Missing control rod insertion setting");
+            }
             int cur = Math.max(0, Math.min(100, ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getControlRodInsertion").orElse(0), 0)));
             int want = Math.max(0, Math.min(100, payload.getInt(KEY_INSERTION)));
             if (cur != want) {
                 changes.add(new ConfigDiff.DiffEntry("insertion", cur + "%", want + "%"));
             }
         } else if (KIND_PORT.equals(kind) && isIoPort(be)) {
+            if (!payload.contains(KEY_IO_DIR)) {
+                return ConfigDiff.incompatible("Missing IO port direction setting");
+            }
             Object cur = ReflectiveBridge.invoke(be, "getIoDirection").orElse(null);
             String want = payload.getString(KEY_IO_DIR);
-            if (cur instanceof Enum<?> e && !e.name().equalsIgnoreCase(want)) {
+            if (!(cur instanceof Enum<?> e)) {
+                return ConfigDiff.incompatible("Target IO direction unavailable");
+            }
+            if (!e.name().equalsIgnoreCase(want)) {
                 changes.add(new ConfigDiff.DiffEntry("io_direction", e.name(), want));
             }
         } else {
@@ -135,8 +166,11 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Extreme Reactors target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not an Extreme Reactors control rod or port");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
@@ -145,6 +179,9 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
         boolean modified = false;
 
         if (KIND_ROD.equals(kind) && ReflectiveBridge.isInstance(be, CLS_CONTROL_ROD)) {
+            if (!payload.contains(KEY_INSERTION)) {
+                return ApplyResult.incompatible("Missing control rod insertion setting");
+            }
             int cur = Math.max(0, Math.min(100, ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getControlRodInsertion").orElse(0), 0)));
             int want = Math.max(0, Math.min(100, payload.getInt(KEY_INSERTION)));
             if (cur != want) {
@@ -152,14 +189,21 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
                 modified = true;
             }
         } else if (KIND_PORT.equals(kind) && isIoPort(be)) {
+            if (!payload.contains(KEY_IO_DIR)) {
+                return ApplyResult.incompatible("Missing IO port direction setting");
+            }
             Object cur = ReflectiveBridge.invoke(be, "getIoDirection").orElse(null);
             String wantName = payload.getString(KEY_IO_DIR);
-            if (cur instanceof Enum<?> e) {
-                Object wantEnum = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), wantName).orElse(null);
-                if (wantEnum != null && wantEnum != cur) {
-                    ReflectiveBridge.invokeAny(be, "setIoDirection", wantEnum);
-                    modified = true;
-                }
+            if (!(cur instanceof Enum<?> e)) {
+                return ApplyResult.incompatible("Target IO direction unavailable");
+            }
+            Object wantEnum = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), wantName).orElse(null);
+            if (wantEnum == null) {
+                return ApplyResult.incompatible("Unsupported IO direction value");
+            }
+            if (wantEnum != cur) {
+                ReflectiveBridge.invokeAny(be, "setIoDirection", wantEnum);
+                modified = true;
             }
         } else {
             return ApplyResult.incompatible("Extreme Reactors target type mismatch");

@@ -125,11 +125,17 @@ public final class LaserIoAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible LaserIO target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a LaserIO node");
         }
         CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_CARDS, Tag.TAG_LIST)) {
+            return ConfigDiff.incompatible("LaserIO blueprint has no card configuration");
+        }
         Direction side = ctx.clickedFace() != null ? ctx.clickedFace() : ReflectiveBridge.parseDirection(payload.getString(KEY_SIDE));
         if (side == null) side = Direction.NORTH;
         Object handler = getNodeSideInventory(be, side);
@@ -166,11 +172,17 @@ public final class LaserIoAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible LaserIO target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a LaserIO node");
         }
         CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_CARDS, Tag.TAG_LIST)) {
+            return ApplyResult.incompatible("LaserIO blueprint has no card configuration");
+        }
         Direction side = ctx.clickedFace() != null ? ctx.clickedFace() : ReflectiveBridge.parseDirection(payload.getString(KEY_SIDE));
         if (side == null) side = Direction.NORTH;
         Object handler = getNodeSideInventory(be, side);

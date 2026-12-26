@@ -1,6 +1,7 @@
 package com.oritong.configbrush.api;
 
 import net.minecraft.resources.ResourceLocation;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -100,6 +101,97 @@ public final class ConfigAdapterRegistry {
 
     public List<IConfigAdapter> all() {
         return sortedSnapshot;
+    }
+
+    /**
+     * Outcome of unified dispatch apply, pairing the resolved adapter (if any) with its result.
+     */
+    public record DispatchApplyResult(@Nullable IConfigAdapter adapter, ApplyResult result) {
+    }
+
+    /**
+     * Unified 4-step compatibility gate shared by server apply and client preview:
+     * <ol>
+     *   <li>Source adapter exists in registry and is not disabled.</li>
+     *   <li>Highest-priority target adapter exists and has the exact same {@link IConfigAdapter#id()}.</li>
+     *   <li>{@code sourceAdapter.supports(targetCtx)} is {@code true}.</li>
+     *   <li>{@code sourceAdapter.isCompatibleTarget(targetCtx, data)} is {@code true}.</li>
+     * </ol>
+     */
+    public Optional<IConfigAdapter> resolveCompatibleAdapter(
+        BrushContext targetCtx,
+        BrushConfigData data,
+        Predicate<ResourceLocation> isDisabled
+    ) {
+        if (targetCtx == null || data == null) {
+            return Optional.empty();
+        }
+        Predicate<ResourceLocation> disabledCheck = isDisabled == null ? id -> false : isDisabled;
+        ResourceLocation sourceAdapterId = data.adapterId();
+        if (disabledCheck.test(sourceAdapterId)) {
+            return Optional.empty();
+        }
+        Optional<IConfigAdapter> sourceOpt = getById(sourceAdapterId);
+        if (sourceOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        IConfigAdapter sourceAdapter = sourceOpt.get();
+        Optional<IConfigAdapter> targetOpt = findAdapter(targetCtx, disabledCheck);
+        if (targetOpt.isEmpty() || !targetOpt.get().id().equals(sourceAdapter.id())) {
+            return Optional.empty();
+        }
+        try {
+            if (!sourceAdapter.supports(targetCtx)) {
+                return Optional.empty();
+            }
+            if (!sourceAdapter.isCompatibleTarget(targetCtx, data)) {
+                return Optional.empty();
+            }
+        } catch (Throwable ignored) {
+            return Optional.empty();
+        }
+        return Optional.of(sourceAdapter);
+    }
+
+    public ConfigDiff dispatchPreviewDiff(
+        BrushContext targetCtx,
+        BrushConfigData data,
+        ApplyOptions options,
+        Predicate<ResourceLocation> isDisabled
+    ) {
+        Optional<IConfigAdapter> adapterOpt = resolveCompatibleAdapter(targetCtx, data, isDisabled);
+        if (adapterOpt.isEmpty()) {
+            return ConfigDiff.incompatible("Incompatible target block");
+        }
+        try {
+            ConfigDiff diff = adapterOpt.get().previewDiff(targetCtx, data, options);
+            return diff == null ? ConfigDiff.incompatible("Incompatible target block") : diff;
+        } catch (Throwable ignored) {
+            return ConfigDiff.incompatible("Incompatible target block");
+        }
+    }
+
+    public DispatchApplyResult dispatchApply(
+        BrushContext targetCtx,
+        BrushConfigData data,
+        ApplyOptions options,
+        IConsumableProvider consumables,
+        Predicate<ResourceLocation> isDisabled
+    ) {
+        Optional<IConfigAdapter> adapterOpt = resolveCompatibleAdapter(targetCtx, data, isDisabled);
+        if (adapterOpt.isEmpty()) {
+            return new DispatchApplyResult(null, ApplyResult.incompatible("Incompatible target block"));
+        }
+        IConfigAdapter adapter = adapterOpt.get();
+        try {
+            ApplyResult result = adapter.apply(targetCtx, data, options, consumables);
+            return new DispatchApplyResult(
+                adapter,
+                result == null ? ApplyResult.incompatible("Incompatible target block") : result
+            );
+        } catch (Throwable ignored) {
+            return new DispatchApplyResult(adapter, ApplyResult.incompatible("Incompatible target block"));
+        }
     }
 
     public void clearForTests() {

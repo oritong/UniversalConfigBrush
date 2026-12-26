@@ -83,7 +83,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
         } catch (Throwable ignored) {
             capturedOpt = Optional.empty();
         }
-        if (capturedOpt.isEmpty()) {
+        if (capturedOpt.isEmpty() || !capturedOpt.get().hasEffectiveConfig()) {
             sendFeedback(player, S2CBrushFeedbackPacket.singleBlock(
                 BrushSoundCue.FAILED, 0, pos, CompatibilityStatus.INCOMPATIBLE,
                 "message.config_brush.capture_unsupported"
@@ -559,26 +559,17 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
         Direction sourceFacing = extractSourceFacing(data);
         BrushContext ctx = sourceFacing == null ? baseCtx : baseCtx.withSourceFacing(sourceFacing);
 
-        Optional<IConfigAdapter> adapterOpt = ConfigAdapterRegistry.get()
-            .findAdapter(ctx, ConfigBrushServerConfig::isAdapterDisabled);
-        if (adapterOpt.isEmpty()) {
-            return new SingleApplyOutcome(CompatibilityStatus.INCOMPATIBLE, null);
-        }
-        IConfigAdapter adapter = adapterOpt.get();
         boolean creative = player.getAbilities().instabuild;
         boolean allowConsumables = storage.applyConsumables() && ConfigBrushServerConfig.allowConsumableAutoInsert();
         ApplyOptions options = ApplyOptions.of(allowConsumables, storage.relativeFacing(), creative, clickedFace);
 
         ConsumableTransaction tx = ConsumableTransaction.forPlayer(player, creative, false);
-        ApplyResult result;
-        try {
-            result = adapter.apply(ctx, data, options, tx);
-        } catch (Throwable ignored) {
-            tx.rollback();
-            return new SingleApplyOutcome(CompatibilityStatus.INCOMPATIBLE, null);
-        }
+        ConfigAdapterRegistry.DispatchApplyResult dispatch = ConfigAdapterRegistry.get().dispatchApply(
+            ctx, data, options, tx, ConfigBrushServerConfig::isAdapterDisabled
+        );
+        ApplyResult result = dispatch.result();
 
-        if (!result.modified()) {
+        if (!result.modified() || dispatch.adapter() == null) {
             tx.rollback();
             return new SingleApplyOutcome(result.status(), null);
         }
@@ -588,7 +579,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
         UndoSnapshot snapshot = new UndoSnapshot(
             pos.immutable(),
             currentBlockId,
-            adapter.id(),
+            dispatch.adapter().id(),
             result.previousSnapshot(),
             result.consumedDeltas().isEmpty() ? tx.recordedDeltas() : result.consumedDeltas(),
             creative

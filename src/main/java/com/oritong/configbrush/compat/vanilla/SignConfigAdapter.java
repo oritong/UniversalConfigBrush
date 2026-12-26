@@ -75,6 +75,12 @@ public final class SignConfigAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
+        // Any SignBlockEntity (vanilla or modded wood sign) shares the same sign text schema.
+        return true;
+    }
+
+    @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
         if (!(ctx.blockEntity() instanceof SignBlockEntity sign)) {
             return Optional.empty();
@@ -84,15 +90,15 @@ public final class SignConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
-        if (!(ctx.blockEntity() instanceof SignBlockEntity sign)) {
-            return ConfigDiff.incompatible("Target is not a Sign");
-        }
-        if (!ID.equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data) || !(ctx.blockEntity() instanceof SignBlockEntity sign)) {
             return ConfigDiff.incompatible("Incompatible config for Sign");
         }
 
         HolderLookup.Provider registries = ctx.level().registryAccess();
         CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_FRONT) && !payload.contains(KEY_BACK) && !payload.contains(KEY_WAXED)) {
+            return ConfigDiff.incompatible("Missing sign configuration data");
+        }
         SignText targetFront = deserializeSignText(payload.getCompound(KEY_FRONT), registries);
         SignText targetBack = deserializeSignText(payload.getCompound(KEY_BACK), registries);
         boolean targetWaxed = payload.getBoolean(KEY_WAXED);
@@ -142,15 +148,15 @@ public final class SignConfigAdapter implements IConfigAdapter {
         ApplyOptions options,
         IConsumableProvider consumables
     ) {
-        if (!(ctx.blockEntity() instanceof SignBlockEntity sign)) {
-            return ApplyResult.incompatible("Target is not a Sign");
-        }
-        if (!ID.equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data) || !(ctx.blockEntity() instanceof SignBlockEntity sign)) {
             return ApplyResult.incompatible("Incompatible config for Sign");
         }
 
         HolderLookup.Provider registries = ctx.level().registryAccess();
         CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_FRONT) && !payload.contains(KEY_BACK) && !payload.contains(KEY_WAXED)) {
+            return ApplyResult.incompatible("Missing sign configuration data");
+        }
         SignText targetFront = deserializeSignText(payload.getCompound(KEY_FRONT), registries);
         SignText targetBack = deserializeSignText(payload.getCompound(KEY_BACK), registries);
         boolean targetWaxed = payload.getBoolean(KEY_WAXED);

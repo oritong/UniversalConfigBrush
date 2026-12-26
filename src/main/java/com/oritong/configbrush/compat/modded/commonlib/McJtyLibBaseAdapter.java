@@ -83,35 +83,53 @@ public final class McJtyLibBaseAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible McJtyLib target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not a McJtyLib block entity");
+        if (be == null) return ConfigDiff.incompatible("Not a McJtyLib block entity");
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains("rs_mode")) {
             Object cur = ReflectiveBridge.invoke(be, "getRSMode").orElse(null);
-            if (cur instanceof Enum<?> e && !e.name().equalsIgnoreCase(payload.getString("rs_mode"))) {
-                changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), payload.getString("rs_mode")));
+            if (cur instanceof Enum<?> e) {
+                comparedAny = true;
+                if (!e.name().equalsIgnoreCase(payload.getString("rs_mode"))) {
+                    changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), payload.getString("rs_mode")));
+                }
             }
         }
         if (payload.contains("extra")) {
-            changes.add(new ConfigDiff.DiffEntry("mcjty_flags", "current", "blueprint"));
+            CompoundTag extra = payload.getCompound("extra");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+            for (String key : SAFE_KEYS) {
+                if (extra.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(extra.get(key))) {
+                        changes.add(new ConfigDiff.DiffEntry(key, "current", "blueprint"));
+                    }
+                }
+            }
         }
+        if (!comparedAny) return ConfigDiff.incompatible("McJtyLib target has no matching config fields");
         if (changes.isEmpty()) return ConfigDiff.noChange("McJtyLib config matches");
         return ConfigDiff.compatible(changes, "McJtyLib config ready (" + changes.size() + " changes)");
     }
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible McJtyLib target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not a McJtyLib block entity");
+        if (be == null) return ApplyResult.incompatible("Not a McJtyLib block entity");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
 
         if (payload.contains("rs_mode")) {
             Object cur = ReflectiveBridge.invoke(be, "getRSMode").orElse(null);
             if (cur instanceof Enum<?> e) {
+                comparedAny = true;
                 Object want = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), payload.getString("rs_mode")).orElse(null);
                 if (want != null && want != cur) {
                     ReflectiveBridge.invokeAny(be, "setRSMode", want);
@@ -122,14 +140,21 @@ public final class McJtyLibBaseAdapter implements IConfigAdapter {
         if (payload.contains("extra")) {
             CompoundTag patch = new CompoundTag();
             CompoundTag extra = payload.getCompound("extra");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : SAFE_KEYS) {
-                if (extra.contains(key)) patch.put(key, extra.get(key).copy());
+                if (extra.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(extra.get(key))) {
+                        patch.put(key, extra.get(key).copy());
+                    }
+                }
             }
             if (!patch.isEmpty()) {
                 ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
                 modified = true;
             }
         }
+        if (!comparedAny && !modified) return ApplyResult.incompatible("McJtyLib target has no matching config fields");
         if (!modified) return ApplyResult.noChange("McJtyLib config unchanged");
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied McJtyLib configuration");

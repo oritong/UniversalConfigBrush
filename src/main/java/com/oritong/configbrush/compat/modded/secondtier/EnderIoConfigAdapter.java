@@ -47,8 +47,14 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
     public boolean supports(BrushContext ctx) {
         BlockEntity be = ctx.blockEntity();
         if (be == null) return false;
-        return ReflectiveBridge.isInstance(be, CLS_IO_CONFIG)
-            || be.getClass().getName().startsWith(PKG_EIO);
+        if (ReflectiveBridge.isInstance(be, CLS_IO_CONFIG)) {
+            return true;
+        }
+        String name = be.getClass().getName();
+        return name.startsWith(PKG_EIO)
+            && (name.startsWith("com.enderio.machines.") || name.startsWith("com.enderio.conduits."))
+            && (ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "getIOMode", 1).isPresent()
+                || ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "getRedstoneControl", 0).isPresent());
     }
 
     @Override
@@ -104,10 +110,12 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible Ender IO target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not an Ender IO configurable block");
+        if (be == null) return ConfigDiff.incompatible("Not an Ender IO configurable block");
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString("source_facing"));
         Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
@@ -120,32 +128,50 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
                 Direction targetDir = options.relativeFacing() ? RelativeFacingUtil.remap(rawDir, srcFacing, tgtFacing) : rawDir;
                 Object cur = ReflectiveBridge.invokeAny(be, "getIOMode", targetDir).orElse(null);
                 String want = sides.getString(key);
-                if (cur instanceof Enum<?> e && !e.name().equalsIgnoreCase(want)) {
-                    changes.add(new ConfigDiff.DiffEntry("io." + targetDir.getSerializedName(), e.name(), want));
+                if (cur instanceof Enum<?> e) {
+                    comparedAny = true;
+                    if (!e.name().equalsIgnoreCase(want)) {
+                        changes.add(new ConfigDiff.DiffEntry("io." + targetDir.getSerializedName(), e.name(), want));
+                    }
                 }
             }
         }
         if (payload.contains("redstone")) {
             Object cur = ReflectiveBridge.invoke(be, "getRedstoneControl").orElse(null);
             String want = payload.getString("redstone");
-            if (cur instanceof Enum<?> e && !e.name().equalsIgnoreCase(want)) {
-                changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), want));
+            if (cur instanceof Enum<?> e) {
+                comparedAny = true;
+                if (!e.name().equalsIgnoreCase(want)) {
+                    changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), want));
+                }
             }
         }
         if (payload.contains("extra")) {
-            changes.add(new ConfigDiff.DiffEntry("enderio_config", "current", "blueprint"));
+            CompoundTag extra = payload.getCompound("extra");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+            for (String key : SAFE_KEYS) {
+                if (extra.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(extra.get(key))) {
+                        changes.add(new ConfigDiff.DiffEntry(key, "current", "blueprint"));
+                    }
+                }
+            }
         }
+        if (!comparedAny) return ConfigDiff.incompatible("Ender IO target has no matching config fields");
         if (changes.isEmpty()) return ConfigDiff.noChange("Ender IO configuration already matches");
         return ConfigDiff.compatible(changes, "Ender IO configuration ready (" + changes.size() + " changes)");
     }
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible Ender IO target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not an Ender IO configurable block");
+        if (be == null) return ApplyResult.incompatible("Not an Ender IO configurable block");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
 
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString("source_facing"));
         Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
@@ -162,6 +188,9 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
                 Object wantMode = ReflectiveBridge.findEnumConstant(ioModeCls, sides.getString(key)).orElse(null);
                 if (wantMode == null) continue;
                 Object curMode = ReflectiveBridge.invokeAny(be, "getIOMode", targetDir).orElse(null);
+                if (curMode != null) {
+                    comparedAny = true;
+                }
                 if (curMode != wantMode) {
                     if (ioConfig != null) {
                         ReflectiveBridge.invokeAny(ioConfig, "setMode", targetDir, wantMode);
@@ -178,6 +207,7 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
         if (payload.contains("redstone")) {
             Object cur = ReflectiveBridge.invoke(be, "getRedstoneControl").orElse(null);
             if (cur instanceof Enum<?> curEnum) {
+                comparedAny = true;
                 Object want = ReflectiveBridge.findEnumConstant(curEnum.getDeclaringClass(), payload.getString("redstone")).orElse(null);
                 if (want != null && want != cur) {
                     ReflectiveBridge.invokeAny(be, "setRedstoneControl", want);
@@ -188,14 +218,21 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
         if (payload.contains("extra")) {
             CompoundTag patch = new CompoundTag();
             CompoundTag extra = payload.getCompound("extra");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : SAFE_KEYS) {
-                if (extra.contains(key)) patch.put(key, extra.get(key).copy());
+                if (extra.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(extra.get(key))) {
+                        patch.put(key, extra.get(key).copy());
+                    }
+                }
             }
             if (!patch.isEmpty()) {
                 ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
                 modified = true;
             }
         }
+        if (!comparedAny && !modified) return ApplyResult.incompatible("Ender IO target has no matching config fields");
         if (!modified) return ApplyResult.noChange("Ender IO configuration unchanged");
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Ender IO configuration");

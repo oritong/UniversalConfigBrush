@@ -101,26 +101,49 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Flux Networks target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a Flux Networks device");
         }
         if (!canAccess(be, ctx.player())) {
             return ConfigDiff.rejected("No permission to modify this Flux device");
         }
         CompoundTag payload = data.virtualPayload();
+        boolean comparedAny = false;
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
 
-        compareInt(changes, "network", ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1), payload.getInt(KEY_NETWORK_ID));
-        compareLong(changes, "limit", ReflectiveBridge.asLong(ReflectiveBridge.invoke(be, "getRawLimit").orElse(0L), 0L), payload.getLong(KEY_LIMIT));
-        compareInt(changes, "priority", ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getRawPriority").orElse(0), 0), payload.getInt(KEY_PRIORITY));
-        compareBool(changes, "disable_limit", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getDisableLimit").orElse(false), false), payload.getBoolean(KEY_DISABLE_LIMIT));
-        compareBool(changes, "surge_mode", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getSurgeMode").orElse(false), false), payload.getBoolean(KEY_SURGE_MODE));
+        if (payload.contains(KEY_NETWORK_ID)) {
+            comparedAny = true;
+            compareInt(changes, "network", ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1), payload.getInt(KEY_NETWORK_ID));
+        }
+        if (payload.contains(KEY_LIMIT)) {
+            comparedAny = true;
+            compareLong(changes, "limit", ReflectiveBridge.asLong(ReflectiveBridge.invoke(be, "getRawLimit").orElse(0L), 0L), payload.getLong(KEY_LIMIT));
+        }
+        if (payload.contains(KEY_PRIORITY)) {
+            comparedAny = true;
+            compareInt(changes, "priority", ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getRawPriority").orElse(0), 0), payload.getInt(KEY_PRIORITY));
+        }
+        if (payload.contains(KEY_DISABLE_LIMIT)) {
+            comparedAny = true;
+            compareBool(changes, "disable_limit", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getDisableLimit").orElse(false), false), payload.getBoolean(KEY_DISABLE_LIMIT));
+        }
+        if (payload.contains(KEY_SURGE_MODE)) {
+            comparedAny = true;
+            compareBool(changes, "surge_mode", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getSurgeMode").orElse(false), false), payload.getBoolean(KEY_SURGE_MODE));
+        }
 
         if (payload.contains(KEY_FORCED_LOADING) && canToggleChunkLoad(be, ctx.player())) {
+            comparedAny = true;
             compareBool(changes, "chunk_load", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isForcedLoading").orElse(false), false), payload.getBoolean(KEY_FORCED_LOADING));
         }
 
+        if (!comparedAny) {
+            return ConfigDiff.incompatible("Flux device blueprint has no recognized fields");
+        }
         if (changes.isEmpty()) {
             return ConfigDiff.noChange("Flux device configuration already matches");
         }
@@ -129,8 +152,11 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Flux Networks target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a Flux Networks device");
         }
         if (!canAccess(be, ctx.player())) {
@@ -139,6 +165,15 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = payload.contains(KEY_NETWORK_ID)
+            || payload.contains(KEY_LIMIT)
+            || payload.contains(KEY_PRIORITY)
+            || payload.contains(KEY_DISABLE_LIMIT)
+            || payload.contains(KEY_SURGE_MODE)
+            || (payload.contains(KEY_FORCED_LOADING) && canToggleChunkLoad(be, ctx.player()));
+        if (!comparedAny) {
+            return ApplyResult.incompatible("Flux device blueprint has no recognized fields");
+        }
 
         int wantNet = payload.getInt(KEY_NETWORK_ID);
         int curNet = ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1);

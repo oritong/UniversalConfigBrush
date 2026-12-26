@@ -72,9 +72,6 @@ public final class ProductiveBeesAdapter implements IConfigAdapter {
             return Optional.empty();
         }
         Map<ResourceLocation, Integer> upgrades = readUpgrades(be);
-        if (upgrades.isEmpty()) {
-            return Optional.empty();
-        }
         CompoundTag payload = new CompoundTag();
         payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
         List<ConsumableRequirement> consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
@@ -95,21 +92,25 @@ public final class ProductiveBeesAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Productive Bees target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx) || getUpgradeHandler(be) == null) {
+        if (be == null || getUpgradeHandler(be) == null) {
             return ConfigDiff.incompatible("Not an upgradeable Productive Bees block");
         }
         CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
+            return ConfigDiff.incompatible("Productive Bees blueprint has no upgrade data");
+        }
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
-        if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
-            Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
-            Map<ResourceLocation, Integer> current = readUpgrades(be);
-            IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
-            UpgradeSyncHelper.appendDiffAndMissing(
-                UPGRADE_PREFIX, "upgrade", desired, current, options.applyConsumables(), preview, changes, missing
-            );
-        }
+        Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
+        Map<ResourceLocation, Integer> current = readUpgrades(be);
+        IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
+        UpgradeSyncHelper.appendDiffAndMissing(
+            UPGRADE_PREFIX, "upgrade", desired, current, options.applyConsumables(), preview, changes, missing
+        );
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("Hive upgrades already match");
         }
@@ -126,22 +127,25 @@ public final class ProductiveBeesAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Productive Bees target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not an upgradeable Productive Bees block");
         }
         Object handler = getUpgradeHandler(be);
         if (handler == null) {
             return ApplyResult.incompatible("Upgrade handler unavailable");
         }
+        CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
+            return ApplyResult.incompatible("Productive Bees blueprint has no upgrade data");
+        }
         if (!options.applyConsumables() || options.dryRun()) {
             return ApplyResult.noChange("Consumables disabled; no virtual settings on hive");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
-        CompoundTag payload = data.virtualPayload();
-        if (!payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
-            return ApplyResult.noChange("No upgrades in blueprint");
-        }
         Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
         Map<ResourceLocation, Integer> current = readUpgrades(be);
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();

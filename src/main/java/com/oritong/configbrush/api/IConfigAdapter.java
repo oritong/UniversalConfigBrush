@@ -8,6 +8,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -33,6 +34,31 @@ public interface IConfigAdapter {
      * Zero-side-effect, low-overhead check safe for client crosshair preview.
      */
     boolean supports(BrushContext ctx);
+
+    /**
+     * Checks whether {@code data} captured by this adapter can be applied to {@code targetCtx}.
+     * Enforces adapter identity, target support, and namespace compatibility by default.
+     */
+    default boolean isCompatibleTarget(BrushContext targetCtx, BrushConfigData data) {
+        if (targetCtx == null || data == null) {
+            return false;
+        }
+        if (!id().equals(data.adapterId())) {
+            return false;
+        }
+        if (!supports(targetCtx)) {
+            return false;
+        }
+        return isCompatibleNamespace(targetCtx.blockId().getNamespace(), data.sourceBlockId().getNamespace());
+    }
+
+    /**
+     * Defines whether two block namespaces may exchange configs under this adapter.
+     * Defaults to strict same-namespace matching.
+     */
+    default boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
+        return Objects.equals(targetNamespace, sourceNamespace);
+    }
 
     Optional<BrushConfigData> capture(BrushContext ctx);
 

@@ -119,6 +119,16 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
+        if (IConfigAdapter.super.isCompatibleNamespace(targetNamespace, sourceNamespace)) {
+            return true;
+        }
+        return targetNamespace != null && sourceNamespace != null
+            && targetNamespace.startsWith("mekanism")
+            && sourceNamespace.startsWith("mekanism");
+    }
+
+    @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
         Object cardAccess = resolveConfigCardAccess(ctx);
         BlockEntity be = ctx.blockEntity();
@@ -222,10 +232,10 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
         // 5. Physical upgrades (never inside config card NBT)
         List<ConsumableRequirement> consumables = List.of();
-        if (be != null) {
+        if (be != null && supportsUpgrades(be)) {
             Map<ResourceLocation, Integer> upgrades = readInstalledUpgrades(be);
+            payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
             if (!upgrades.isEmpty()) {
-                payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
                 consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
                 int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
                 summary.put("upgrades", String.valueOf(total));
@@ -248,6 +258,9 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Mekanism configuration target");
+        }
         Object cardAccess = resolveConfigCardAccess(ctx);
         BlockEntity be = ctx.blockEntity();
         if (cardAccess == null && (be == null || !supports(ctx))) {
@@ -256,12 +269,14 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        boolean comparedAny = false;
 
         Direction sourceFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_DIR));
         Direction targetFacing = be != null ? getMekanismDirection(be, ctx) : ctx.targetHorizontalFacing().orElse(null);
 
         if (payload.contains(KEY_CARD_DATA, Tag.TAG_COMPOUND) && cardAccess != null) {
             if (isCardDataCompatible(cardAccess, payload)) {
+                comparedAny = true;
                 CompoundTag wantCard = sanitizeConfigCardData(payload.getCompound(KEY_CARD_DATA));
                 // Avoid double-reporting keys already diffed explicitly below
                 if (payload.contains(KEY_SIDES)) {
@@ -302,6 +317,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
                         boolean supported = ReflectiveBridge.asBoolean(
                             ReflectiveBridge.invokeAny(info, "supports", wantDt).orElse(false), false);
                         if (!enabled || !supported) continue;
+                        comparedAny = true;
                         Object curDt = ReflectiveBridge.invokeAny(info, "getDataType", targetRelSide).orElse(null);
                         if (curDt instanceof Enum<?> curEnum && wantDt instanceof Enum<?> wantEnum && curEnum != wantEnum) {
                             changes.add(new ConfigDiff.DiffEntry(
@@ -326,6 +342,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
                     Object info = ReflectiveBridge.invokeAny(configComp, "getConfig", tx).orElse(null);
                     if (info == null) continue;
                     if (!ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(info, "canEject").orElse(false), false)) continue;
+                    comparedAny = true;
                     boolean want = ejectTag.getBoolean(txName);
                     boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(info, "isEjecting").orElse(false), false);
                     if (cur != want) {
@@ -338,20 +355,27 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
         if (be != null && payload.contains(KEY_REDSTONE) && ReflectiveBridge.isInstance(be, CLS_REDSTONE)) {
             Object cur = ReflectiveBridge.invoke(be, "getControlType").orElse(null);
             String want = payload.getString(KEY_REDSTONE);
-            if (cur instanceof Enum<?> curEnum && !curEnum.name().equalsIgnoreCase(want)) {
-                changes.add(new ConfigDiff.DiffEntry("redstone", curEnum.name(), want));
+            if (cur instanceof Enum<?> curEnum) {
+                comparedAny = true;
+                if (!curEnum.name().equalsIgnoreCase(want)) {
+                    changes.add(new ConfigDiff.DiffEntry("redstone", curEnum.name(), want));
+                }
             }
         }
 
         if (be != null && payload.contains(KEY_DUMP_MODE)) {
             Object cur = readDumpMode(be);
             String want = payload.getString(KEY_DUMP_MODE);
-            if (cur instanceof Enum<?> curEnum && !curEnum.name().equalsIgnoreCase(want)) {
-                changes.add(new ConfigDiff.DiffEntry("dump_mode", curEnum.name(), want));
+            if (cur instanceof Enum<?> curEnum) {
+                comparedAny = true;
+                if (!curEnum.name().equalsIgnoreCase(want)) {
+                    changes.add(new ConfigDiff.DiffEntry("dump_mode", curEnum.name(), want));
+                }
             }
         }
 
         if (be != null && payload.contains(KEY_UPGRADES) && supportsUpgrades(be)) {
+            comparedAny = true;
             Map<ResourceLocation, Integer> desired = filterSupportedUpgrades(be, UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES)));
             Map<ResourceLocation, Integer> current = readInstalledUpgrades(be);
             IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
@@ -367,6 +391,9 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             );
         }
 
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.incompatible("Mekanism target has no matching config fields");
+        }
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("Mekanism configuration already matches");
         }
@@ -383,6 +410,9 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Mekanism configuration target");
+        }
         Object cardAccess = resolveConfigCardAccess(ctx);
         BlockEntity be = ctx.blockEntity();
         if (cardAccess == null && (be == null || !supports(ctx))) {
@@ -391,6 +421,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         boolean cardApplied = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
@@ -399,6 +430,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
         // 1. Native IConfigCardAccess capability import (sanitized, zero chat spam)
         if (cardAccess != null && payload.contains(KEY_CARD_DATA, Tag.TAG_COMPOUND) && isCardDataCompatible(cardAccess, payload)) {
+            comparedAny = true;
             CompoundTag sanitized = sanitizeConfigCardData(payload.getCompound(KEY_CARD_DATA));
             // When explicit relative side IO is present, let step 2 apply rotated sides cleanly.
             if (be != null && payload.contains(KEY_SIDES) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
@@ -443,6 +475,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
                         boolean supported = ReflectiveBridge.asBoolean(
                             ReflectiveBridge.invokeAny(info, "supports", wantDt).orElse(false), false);
                         if (!enabled || !supported) continue;
+                        comparedAny = true;
                         boolean changedSide = ReflectiveBridge.asBoolean(
                             ReflectiveBridge.invokeAny(info, "setDataType", wantDt, targetRelSide).orElse(false), false);
                         if (changedSide) {
@@ -466,6 +499,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
                     Object info = ReflectiveBridge.invokeAny(configComp, "getConfig", tx).orElse(null);
                     if (info == null) continue;
                     if (!ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(info, "canEject").orElse(false), false)) continue;
+                    comparedAny = true;
                     boolean want = ejectTag.getBoolean(txName);
                     boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(info, "isEjecting").orElse(false), false);
                     if (cur != want) {
@@ -483,16 +517,22 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             if (want != null) {
                 boolean supported = ReflectiveBridge.asBoolean(
                     ReflectiveBridge.invokeAny(be, "supportsMode", want).orElse(true), true);
-                Object cur = ReflectiveBridge.invoke(be, "getControlType").orElse(null);
-                if (supported && cur != want) {
-                    ReflectiveBridge.invokeAny(be, "setControlType", want);
-                    modified = true;
+                if (supported) {
+                    comparedAny = true;
+                    Object cur = ReflectiveBridge.invoke(be, "getControlType").orElse(null);
+                    if (cur != want) {
+                        ReflectiveBridge.invokeAny(be, "setControlType", want);
+                        modified = true;
+                    }
                 }
             }
         }
 
         // 5. Apply Dump Mode
         if (be != null && payload.contains(KEY_DUMP_MODE)) {
+            if (readDumpMode(be) instanceof Enum<?>) {
+                comparedAny = true;
+            }
             if (writeDumpMode(be, payload.getString(KEY_DUMP_MODE))) {
                 modified = true;
             }
@@ -504,27 +544,32 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
         }
 
         // 6. Apply Physical Upgrades (strictly via UpgradeSyncHelper + IConsumableProvider)
-        if (be != null && options.applyConsumables() && !options.dryRun()
-            && payload.contains(KEY_UPGRADES) && supportsUpgrades(be)) {
-            Map<ResourceLocation, Integer> desired = filterSupportedUpgrades(be, UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES)));
-            Map<ResourceLocation, Integer> current = readInstalledUpgrades(be);
-            Object upgradeComp = ReflectiveBridge.invoke(be, "getComponent").orElse(null);
-            if (upgradeComp != null) {
-                boolean upgChanged = UpgradeSyncHelper.syncUpgrades(
-                    UPGRADE_PREFIX,
-                    desired,
-                    current,
-                    consumables,
-                    (itemId, stack) -> insertUpgrade(upgradeComp, itemId, stack),
-                    (itemId, maxCount) -> extractUpgradeDirect(be, upgradeComp, itemId, maxCount),
-                    missing
-                );
-                if (upgChanged) {
-                    modified = true;
+        if (be != null && payload.contains(KEY_UPGRADES) && supportsUpgrades(be)) {
+            comparedAny = true;
+            if (options.applyConsumables() && !options.dryRun()) {
+                Map<ResourceLocation, Integer> desired = filterSupportedUpgrades(be, UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES)));
+                Map<ResourceLocation, Integer> current = readInstalledUpgrades(be);
+                Object upgradeComp = ReflectiveBridge.invoke(be, "getComponent").orElse(null);
+                if (upgradeComp != null) {
+                    boolean upgChanged = UpgradeSyncHelper.syncUpgrades(
+                        UPGRADE_PREFIX,
+                        desired,
+                        current,
+                        consumables,
+                        (itemId, stack) -> insertUpgrade(upgradeComp, itemId, stack),
+                        (itemId, maxCount) -> extractUpgradeDirect(be, upgradeComp, itemId, maxCount),
+                        missing
+                    );
+                    if (upgChanged) {
+                        modified = true;
+                    }
                 }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) {
+            return ApplyResult.incompatible("Mekanism target has no matching config fields");
+        }
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("Mekanism configuration unchanged");
         }

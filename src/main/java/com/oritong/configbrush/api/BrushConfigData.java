@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Version-neutral configuration payload captured from or applied to a block/block entity.
@@ -28,6 +29,7 @@ public record BrushConfigData(
     Map<String, String> previewSummary
 ) {
     public static final int CURRENT_SCHEMA_VERSION = 1;
+    private static final Set<String> METADATA_ONLY_KEYS = Set.of("source_facing", "source_side", "kind");
 
     public static final Codec<BrushConfigData> CODEC = RecordCodecBuilder.create(instance -> instance.group(
         Codec.INT.optionalFieldOf("schema_version", CURRENT_SCHEMA_VERSION).forGetter(BrushConfigData::schemaVersion),
@@ -70,6 +72,26 @@ public record BrushConfigData(
 
     public boolean hasConsumables() {
         return !consumables.isEmpty();
+    }
+
+    /**
+     * Returns {@code true} if this payload carries at least one real setting, upgrade map
+     * (including explicit empty upgrade maps such as {@code "addons": {}}), or consumable
+     * requirement beyond pure metadata keys.
+     */
+    public boolean hasEffectiveConfig() {
+        if (!consumables.isEmpty()) {
+            return true;
+        }
+        if (virtualPayload.isEmpty()) {
+            return false;
+        }
+        for (String key : virtualPayload.getAllKeys()) {
+            if (!METADATA_ONLY_KEYS.contains(key)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public void encode(FriendlyByteBuf buf) {

@@ -112,13 +112,15 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
 
         // 2. Physical upgrades via UpgradeHandler (never stored inventory!)
         Object upgradeHandler = ReflectiveBridge.invoke(wrapper, "getUpgradeHandler").orElse(null);
-        Map<ResourceLocation, Integer> upgrades = readUpgrades(upgradeHandler);
         List<ConsumableRequirement> consumables = List.of();
-        if (!upgrades.isEmpty()) {
+        if (upgradeHandler != null) {
+            Map<ResourceLocation, Integer> upgrades = readUpgrades(upgradeHandler);
             payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
-            consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
-            int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
-            summary.put("upgrades", String.valueOf(total));
+            if (!upgrades.isEmpty()) {
+                consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
+                int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
+                summary.put("upgrades", String.valueOf(total));
+            }
         }
 
         if (payload.isEmpty()) {
@@ -137,8 +139,11 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Sophisticated Storage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a Sophisticated Storage block");
         }
         Object wrapper = ReflectiveBridge.invoke(be, "getStorageWrapper").orElse(null);
@@ -149,16 +154,20 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
         IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
+        boolean comparedAny = false;
 
         if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
+            comparedAny = true;
             changes.add(new ConfigDiff.DiffEntry("storage_settings", "current", "blueprint"));
         }
         if (payload.contains(KEY_MEMORY, Tag.TAG_COMPOUND)) {
+            comparedAny = true;
             changes.add(new ConfigDiff.DiffEntry("memory_slots", "current", "blueprint"));
         }
         if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
             Object upgradeHandler = ReflectiveBridge.invoke(wrapper, "getUpgradeHandler").orElse(null);
             if (upgradeHandler != null) {
+                comparedAny = true;
                 UpgradeSyncHelper.appendDiffAndMissing(
                     UPGRADE_PREFIX, "upgrade",
                     UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES)),
@@ -168,6 +177,9 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.incompatible("Sophisticated Storage target has no matching config fields");
+        }
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("Sophisticated Storage config matches");
         }
@@ -184,8 +196,11 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Sophisticated Storage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a Sophisticated Storage block");
         }
         Object wrapper = ReflectiveBridge.invoke(be, "getStorageWrapper").orElse(null);
@@ -195,6 +210,7 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         Object settingsHandler = ReflectiveBridge.invoke(wrapper, "getSettingsHandler").orElse(null);
@@ -205,6 +221,7 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
                     CompoundTag want = payload.getCompound(KEY_SETTINGS);
                     for (String key : want.getAllKeys()) {
                         if (!SAFE_SETTINGS_KEYS.contains(key)) continue;
+                        comparedAny = true;
                         Tag val = want.get(key);
                         if (val != null && (!targetTag.contains(key) || !targetTag.get(key).equals(val))) {
                             targetTag.put(key, val.copy());
@@ -223,6 +240,7 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
                         settingsHandler, "getTypeCategory", new Class<?>[]{Class.class}, memClass
                     ).orElse(null);
                     if (memCat != null) {
+                        comparedAny = true;
                         ReflectiveBridge.invokeAny(memCat, "deserialize", payload.getCompound(KEY_MEMORY).copy());
                         modified = true;
                     }
@@ -230,25 +248,31 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
             }
         }
 
-        if (options.applyConsumables() && !options.dryRun() && payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
+        if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
             Object upgradeHandler = ReflectiveBridge.invoke(wrapper, "getUpgradeHandler").orElse(null);
             if (upgradeHandler != null) {
-                Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
-                Map<ResourceLocation, Integer> current = readUpgrades(upgradeHandler);
-                if (UpgradeSyncHelper.syncUpgrades(
-                    UPGRADE_PREFIX,
-                    desired,
-                    current,
-                    consumables,
-                    (id, stack) -> insertUpgrade(upgradeHandler, stack),
-                    (id, max) -> extractUpgrade(upgradeHandler, id, max),
-                    missing
-                )) {
-                    modified = true;
+                comparedAny = true;
+                if (options.applyConsumables() && !options.dryRun()) {
+                    Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
+                    Map<ResourceLocation, Integer> current = readUpgrades(upgradeHandler);
+                    if (UpgradeSyncHelper.syncUpgrades(
+                        UPGRADE_PREFIX,
+                        desired,
+                        current,
+                        consumables,
+                        (id, stack) -> insertUpgrade(upgradeHandler, stack),
+                        (id, max) -> extractUpgrade(upgradeHandler, id, max),
+                        missing
+                    )) {
+                        modified = true;
+                    }
                 }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) {
+            return ApplyResult.incompatible("Sophisticated Storage target has no matching config fields");
+        }
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("Sophisticated Storage unchanged");
         }

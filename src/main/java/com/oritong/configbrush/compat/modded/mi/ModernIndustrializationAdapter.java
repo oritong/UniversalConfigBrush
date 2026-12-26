@@ -85,6 +85,12 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     private static final String KEY_ITEM_PIPES = "item_pipes";
     private static final String KEY_FLUID_PIPES = "fluid_pipes";
 
+    private static final Set<String> MI_ECOSYSTEM_NAMESPACES = Set.of(
+        "modern_industrialization",
+        "extended_industrialization",
+        "industrialization_overdrive"
+    );
+
     @Override
     public ResourceLocation id() {
         return ID;
@@ -103,6 +109,34 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         }
         return ReflectiveBridge.isInstance(be, CLS_MACHINE_BE)
             || ReflectiveBridge.isInstance(be, CLS_PIPE_BE);
+    }
+
+    @Override
+    public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
+        if (IConfigAdapter.super.isCompatibleNamespace(targetNamespace, sourceNamespace)) {
+            return true;
+        }
+        return MI_ECOSYSTEM_NAMESPACES.contains(targetNamespace)
+            && MI_ECOSYSTEM_NAMESPACES.contains(sourceNamespace);
+    }
+
+    @Override
+    public boolean isCompatibleTarget(BrushContext targetCtx, BrushConfigData data) {
+        if (!IConfigAdapter.super.isCompatibleTarget(targetCtx, data)) {
+            return false;
+        }
+        BlockEntity be = targetCtx.blockEntity();
+        if (be == null) {
+            return false;
+        }
+        String kind = data.virtualPayload().getString(KEY_KIND);
+        if (KIND_PIPE.equals(kind)) {
+            return ReflectiveBridge.isInstance(be, CLS_PIPE_BE);
+        }
+        if (KIND_MACHINE.equals(kind)) {
+            return ReflectiveBridge.isInstance(be, CLS_MACHINE_BE);
+        }
+        return false;
     }
 
     @Override
@@ -256,7 +290,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             }
         }
 
-        return Optional.of(new BrushConfigData(
+        BrushConfigData candidate = new BrushConfigData(
             BrushConfigData.CURRENT_SCHEMA_VERSION,
             ID,
             ctx.blockId(),
@@ -264,7 +298,11 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             payload,
             consumables,
             summary
-        ));
+        );
+        if (!candidate.hasEffectiveConfig()) {
+            return Optional.empty();
+        }
+        return Optional.of(candidate);
     }
 
     private Optional<BrushConfigData> capturePipe(BrushContext ctx, BlockEntity be) {
@@ -364,8 +402,11 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Modern Industrialization target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a Modern Industrialization machine or pipe");
         }
         CompoundTag payload = data.virtualPayload();
@@ -383,6 +424,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
         IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
+        boolean comparedAny = false;
 
         Object orientation = ReflectiveBridge.getField(be, "orientation").orElse(null);
         if (orientation != null) {
@@ -393,6 +435,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             if (payload.contains(KEY_OUTPUT_DIR) && ReflectiveBridge.asBoolean(ReflectiveBridge.getField(params, "hasOutput").orElse(false), false)) {
                 Direction rawOut = ReflectiveBridge.parseDirection(payload.getString(KEY_OUTPUT_DIR));
                 if (rawOut != null) {
+                    comparedAny = true;
                     Direction wantOut = options.relativeFacing() && srcFacing != null && tgtFacing != null
                         ? com.oritong.configbrush.api.RelativeFacingUtil.remap(rawOut, srcFacing, tgtFacing)
                         : rawOut;
@@ -403,11 +446,13 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
                 }
             }
             if (payload.contains(KEY_EXTRACT_ITEMS) && ReflectiveBridge.asBoolean(ReflectiveBridge.getField(params, "hasExtractItems").orElse(false), false)) {
+                comparedAny = true;
                 boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(orientation, "extractItems").orElse(false), false);
                 boolean want = payload.getBoolean(KEY_EXTRACT_ITEMS);
                 if (cur != want) changes.add(new ConfigDiff.DiffEntry("auto_extract_items", String.valueOf(cur), String.valueOf(want)));
             }
             if (payload.contains(KEY_EXTRACT_FLUIDS) && ReflectiveBridge.asBoolean(ReflectiveBridge.getField(params, "hasExtractFluids").orElse(false), false)) {
+                comparedAny = true;
                 boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(orientation, "extractFluids").orElse(false), false);
                 boolean want = payload.getBoolean(KEY_EXTRACT_FLUIDS);
                 if (cur != want) changes.add(new ConfigDiff.DiffEntry("auto_extract_fluids", String.valueOf(cur), String.valueOf(want)));
@@ -415,9 +460,11 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         }
 
         if (payload.contains(KEY_ITEM_SLOTS, Tag.TAG_LIST)) {
+            comparedAny = true;
             changes.add(new ConfigDiff.DiffEntry("item_slot_locks", "current", "blueprint"));
         }
         if (payload.contains(KEY_FLUID_SLOTS, Tag.TAG_LIST)) {
+            comparedAny = true;
             changes.add(new ConfigDiff.DiffEntry("fluid_slot_locks", "current", "blueprint"));
         }
         if (payload.contains(KEY_ACTIVE_SHAPE)) {
@@ -425,24 +472,30 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             if (shapeComp != null) {
                 int curShape = ReflectiveBridge.asInt(ReflectiveBridge.invoke(shapeComp, "getActiveShapeIndex").orElse(-1), -1);
                 int wantShape = payload.getInt(KEY_ACTIVE_SHAPE);
-                if (curShape >= 0 && curShape != wantShape && isValidActiveShape(shapeComp, wantShape)) {
-                    changes.add(new ConfigDiff.DiffEntry("active_shape", String.valueOf(curShape), String.valueOf(wantShape)));
+                if (curShape >= 0 && isValidActiveShape(shapeComp, wantShape)) {
+                    comparedAny = true;
+                    if (curShape != wantShape) {
+                        changes.add(new ConfigDiff.DiffEntry("active_shape", String.valueOf(curShape), String.valueOf(wantShape)));
+                    }
                 }
             }
         }
 
         if (options.applyConsumables()) {
-            previewSingleUpgrade(be, CLS_UPGRADE_COMP, SLOT_UPGRADE_PREFIX,
+            comparedAny |= previewSingleUpgrade(be, CLS_UPGRADE_COMP, SLOT_UPGRADE_PREFIX,
                 ResourceLocation.tryParse(payload.getString(KEY_UPGRADE_ITEM)), payload.getInt(KEY_UPGRADE_COUNT),
                 preview, changes, missing);
-            previewSingleSlot(be, CLS_REDSTONE_COMP, SLOT_REDSTONE, "redstone_module",
+            comparedAny |= previewSingleSlot(be, CLS_REDSTONE_COMP, SLOT_REDSTONE, "redstone_module",
                 ResourceLocation.tryParse(payload.getString(KEY_REDSTONE_MODULE)), preview, changes, missing);
-            previewSingleSlot(be, CLS_OVERDRIVE_COMP, SLOT_OVERDRIVE, "overdrive_module",
+            comparedAny |= previewSingleSlot(be, CLS_OVERDRIVE_COMP, SLOT_OVERDRIVE, "overdrive_module",
                 ResourceLocation.tryParse(payload.getString(KEY_OVERDRIVE_MODULE)), preview, changes, missing);
-            previewSingleSlot(be, CLS_CASING_COMP, SLOT_CASING, "casing",
+            comparedAny |= previewSingleSlot(be, CLS_CASING_COMP, SLOT_CASING, "casing",
                 ResourceLocation.tryParse(payload.getString(KEY_CASING_ITEM)), preview, changes, missing);
         }
 
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.incompatible("MI machine has no matching config fields");
+        }
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("MI machine configuration already matches");
         }
@@ -453,15 +506,22 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     }
 
     private ConfigDiff previewPipe(BrushContext ctx, CompoundTag payload, ApplyOptions options) {
+        BlockEntity be = ctx.blockEntity();
+        Object nodesObj = be != null ? ReflectiveBridge.invoke(be, "getNodes").orElse(null) : null;
+        if (!(nodesObj instanceof Set<?> nodes)) {
+            return ConfigDiff.incompatible("MI pipe nodes unavailable");
+        }
+        boolean hasItemNode = nodes.stream().anyMatch(n -> ReflectiveBridge.isInstance(n, CLS_ITEM_NODE));
+        boolean hasFluidNode = nodes.stream().anyMatch(n -> ReflectiveBridge.isInstance(n, CLS_FLUID_NODE));
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
-        if (payload.contains(KEY_ITEM_PIPES, Tag.TAG_LIST)) {
+        if (hasItemNode && payload.contains(KEY_ITEM_PIPES, Tag.TAG_LIST)) {
             changes.add(new ConfigDiff.DiffEntry("item_pipe_config", "current", "blueprint"));
         }
-        if (payload.contains(KEY_FLUID_PIPES, Tag.TAG_LIST)) {
+        if (hasFluidNode && payload.contains(KEY_FLUID_PIPES, Tag.TAG_LIST)) {
             changes.add(new ConfigDiff.DiffEntry("fluid_pipe_config", "current", "blueprint"));
         }
         if (changes.isEmpty()) {
-            return ConfigDiff.noChange("MI pipe configuration unchanged");
+            return ConfigDiff.incompatible("MI pipe type mismatch");
         }
         return ConfigDiff.compatible(changes, "MI pipe configuration ready");
     }
@@ -473,8 +533,11 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Modern Industrialization target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a Modern Industrialization machine or pipe");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
@@ -498,6 +561,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         IConsumableProvider consumables
     ) {
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         // 1. OrientationComponent
@@ -510,6 +574,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             if (payload.contains(KEY_OUTPUT_DIR) && ReflectiveBridge.asBoolean(ReflectiveBridge.getField(params, "hasOutput").orElse(false), false)) {
                 Direction rawOut = ReflectiveBridge.parseDirection(payload.getString(KEY_OUTPUT_DIR));
                 if (rawOut != null) {
+                    comparedAny = true;
                     Direction wantOut = options.relativeFacing() && srcFacing != null && tgtFacing != null
                         ? com.oritong.configbrush.api.RelativeFacingUtil.remap(rawOut, srcFacing, tgtFacing)
                         : rawOut;
@@ -521,6 +586,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
                 }
             }
             if (payload.contains(KEY_EXTRACT_ITEMS) && ReflectiveBridge.asBoolean(ReflectiveBridge.getField(params, "hasExtractItems").orElse(false), false)) {
+                comparedAny = true;
                 boolean want = payload.getBoolean(KEY_EXTRACT_ITEMS);
                 boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(orientation, "extractItems").orElse(false), false);
                 if (cur != want && ReflectiveBridge.setField(orientation, "extractItems", want)) {
@@ -528,6 +594,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
                 }
             }
             if (payload.contains(KEY_EXTRACT_FLUIDS) && ReflectiveBridge.asBoolean(ReflectiveBridge.getField(params, "hasExtractFluids").orElse(false), false)) {
+                comparedAny = true;
                 boolean want = payload.getBoolean(KEY_EXTRACT_FLUIDS);
                 boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(orientation, "extractFluids").orElse(false), false);
                 if (cur != want && ReflectiveBridge.setField(orientation, "extractFluids", want)) {
@@ -542,6 +609,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             if (payload.contains(KEY_ITEM_SLOTS, Tag.TAG_LIST)) {
                 Object listObj = ReflectiveBridge.invoke(miInv, "getItemStacks").orElse(null);
                 if (listObj instanceof List<?> stacks) {
+                    comparedAny = true;
                     ListTag list = payload.getList(KEY_ITEM_SLOTS, Tag.TAG_COMPOUND);
                     for (int i = 0; i < list.size(); i++) {
                         CompoundTag entry = list.getCompound(i);
@@ -572,6 +640,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             if (payload.contains(KEY_FLUID_SLOTS, Tag.TAG_LIST)) {
                 Object listObj = ReflectiveBridge.invoke(miInv, "getFluidStacks").orElse(null);
                 if (listObj instanceof List<?> stacks) {
+                    comparedAny = true;
                     ListTag list = payload.getList(KEY_FLUID_SLOTS, Tag.TAG_COMPOUND);
                     for (int i = 0; i < list.size(); i++) {
                         CompoundTag entry = list.getCompound(i);
@@ -599,8 +668,9 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             if (shapeComp != null) {
                 int wantShape = payload.getInt(KEY_ACTIVE_SHAPE);
                 int curShape = ReflectiveBridge.asInt(ReflectiveBridge.invoke(shapeComp, "getActiveShapeIndex").orElse(-1), -1);
-                if (curShape >= 0 && curShape != wantShape && isValidActiveShape(shapeComp, wantShape)) {
-                    if (ReflectiveBridge.setField(shapeComp, "activeShape", wantShape)) {
+                if (curShape >= 0 && isValidActiveShape(shapeComp, wantShape)) {
+                    comparedAny = true;
+                    if (curShape != wantShape && ReflectiveBridge.setField(shapeComp, "activeShape", wantShape)) {
                         modified = true;
                     }
                 }
@@ -683,6 +753,9 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) {
+            return ApplyResult.incompatible("MI machine has no matching config fields");
+        }
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("MI machine configuration unchanged");
         }
@@ -950,11 +1023,11 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         ReflectiveBridge.findEnumConstant(cls, typeName).ifPresent(e -> ReflectiveBridge.setField(conn, "type", e));
     }
 
-    private static void previewSingleUpgrade(
+    private static boolean previewSingleUpgrade(
         BlockEntity be, String compClass, String prefix, @Nullable ResourceLocation wantId, int wantCount,
         IConsumableProvider preview, List<ConfigDiff.DiffEntry> changes, List<ConfigDiff.MissingConsumable> missing
     ) {
-        if (getComponent(be, compClass) == null) return;
+        if (getComponent(be, compClass) == null || (wantId == null && wantCount <= 0)) return false;
         ItemStack cur = getDropStack(be, compClass);
         Map<ResourceLocation, Integer> curMap = new LinkedHashMap<>();
         ResourceLocation curId = ReflectiveBridge.itemId(cur);
@@ -962,22 +1035,22 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         Map<ResourceLocation, Integer> wantMap = new LinkedHashMap<>();
         if (wantId != null && wantCount > 0) wantMap.put(wantId, wantCount);
         UpgradeSyncHelper.appendDiffAndMissing(prefix, "upgrade", wantMap, curMap, true, preview, changes, missing);
+        return true;
     }
 
-    private static void previewSingleSlot(
+    private static boolean previewSingleSlot(
         BlockEntity be, String compClass, String slotKey, String label, @Nullable ResourceLocation wantId,
         IConsumableProvider preview, List<ConfigDiff.DiffEntry> changes, List<ConfigDiff.MissingConsumable> missing
     ) {
-        if (getComponent(be, compClass) == null) return;
+        if (getComponent(be, compClass) == null || wantId == null) return false;
         ResourceLocation curId = ReflectiveBridge.itemId(getDropStack(be, compClass));
-        if ((wantId == null && curId == null) || (wantId != null && wantId.equals(curId))) return;
-        changes.add(new ConfigDiff.DiffEntry(label, curId == null ? "none" : curId.getPath(), wantId == null ? "none" : wantId.getPath()));
-        if (wantId != null) {
-            ConsumableRequirement req = new ConsumableRequirement(slotKey, wantId, false, 1, null, true);
-            int available = preview.countAvailable(req);
-            if (available < 1) {
-                missing.add(new ConfigDiff.MissingConsumable(req, available, 1));
-            }
+        if (wantId.equals(curId)) return true;
+        changes.add(new ConfigDiff.DiffEntry(label, curId == null ? "none" : curId.getPath(), wantId.getPath()));
+        ConsumableRequirement req = new ConsumableRequirement(slotKey, wantId, false, 1, null, true);
+        int available = preview.countAvailable(req);
+        if (available < 1) {
+            missing.add(new ConfigDiff.MissingConsumable(req, available, 1));
         }
+        return true;
     }
 }

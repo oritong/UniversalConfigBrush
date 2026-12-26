@@ -9,13 +9,14 @@ import com.oritong.configbrush.api.ConsumableRequirement;
 import com.oritong.configbrush.api.ConsumedDelta;
 import com.oritong.configbrush.api.IConfigAdapter;
 import com.oritong.configbrush.api.IConsumableProvider;
-import com.oritong.configbrush.api.RelativeFacingUtil;
+import com.oritong.configbrush.compat.modded.commonlib.TitaniumBaseAdapter;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import com.oritong.configbrush.compat.modded.util.UpgradeSyncHelper;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import org.jetbrains.annotations.Nullable;
@@ -25,39 +26,52 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 
 /**
- * Dedicated soft-compat adapter for Industrial Foregoing 1.21.1.
+ * Dedicated soft-compat adapter for Industrial Foregoing 1.21.
  *
- * <p>Covers {@code IndustrialMachineTile}, {@code HydroponicBedTile}, {@code LaserDrillTile},
- * {@code LaserBaseTile}, brewery/fermenter/dissolution/mob machines. Mirrors the settings copied
- * by Industrial Foregoing's {@code machine_settings_copier}:
+ * <p>Bridges the verified {@code com.buuz135.industrial.api.IMachineSettings} API directly
+ * (never simulating right-click on {@code MachineSettingCopier}):
  * <ul>
- *   <li>Virtual: 6-side IO push/pull/disabled/enabled (with relative facing), redstone mode,
- *       show-area/range/filter flags.</li>
- *   <li>Physical consumables: Speed, Efficiency, Processing, and Range addons via
- *       {@link UpgradeSyncHelper} with real extraction on undo.</li>
+ *   <li>{@code IMachineSettings#saveSettings(Player, CompoundTag)} /
+ *       {@code IMachineSettings#loadSettings(Player, CompoundTag)} with {@code player = null}
+ *       and {@code MACHINE_ADDONS} stripped so addons are handled exclusively by
+ *       {@link UpgradeSyncHelper}.</li>
+ *   <li>Sided IO ({@code SIDENESS_INVENTORY}, {@code SIDENESS_TANK}) using Titanium 1.21's real
+ *       {@code FacingUtil.Sideness} ({@code FRONT/BACK/LEFT/RIGHT/TOP/BOTTOM}) and
+ *       {@code IFacingComponent.FaceMode}, plus explicit rebuild of both inventory and tank
+ *       capabilities (working around IF 1.21's missing tank capability rebuild).</li>
+ *   <li>All machine-specific settings serialized by IF subclasses ({@code REDSTONE_MODE},
+ *       {@code FILTER}, {@code WA_showingArea}, {@code WA_spawnParticles}, {@code MC_drops},
+ *       {@code MC_exactCopy}, {@code PS_locked/PS_filter}, {@code DC_locked/DC_filter},
+ *       {@code BR_locked/BR_filter}, {@code EE_extractEnchants}, {@code SelectedLevel},
+ *       {@code DM_dye}, {@code FS_production/FS_seal}, {@code FL_miningDepth}, {@code OL_miningDepth},
+ *       {@code MSWF_*}, {@code PB_OutputFilter}).</li>
+ *   <li>Physical addons (Speed, Efficiency, Processing, Range tiers; distinct item IDs in IF 1.21)
+ *       via {@code MachineTile#getAugmentInventory()} and {@code canAcceptAugment(ItemStack)},
+ *       with anti-dupe extraction on undo.</li>
  * </ul>
  */
 public final class IndustrialForegoingAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "industrialforegoing");
     private static final String ADDON_PREFIX = "if_addon";
 
+    private static final String CLS_MACHINE_SETTINGS = "com.buuz135.industrial.api.IMachineSettings";
     private static final String CLS_IF_MACHINE = "com.buuz135.industrial.block.tile.IndustrialMachineTile";
     private static final String CLS_IF_AREA = "com.buuz135.industrial.block.tile.IndustrialAreaWorkingTile";
-    private static final String PKG_IF_BLOCK = "com.buuz135.industrial.block.";
+
+    // Exact IMachineSettings NBT keys verified against Industrial Foregoing 1.21 source
+    public static final String IF_KEY_ADDONS = "MACHINE_ADDONS";
+    public static final String IF_KEY_REDSTONE = "REDSTONE_MODE";
+    public static final String IF_KEY_SIDE_INV = "SIDENESS_INVENTORY";
+    public static final String IF_KEY_SIDE_TANK = "SIDENESS_TANK";
+    public static final String IF_KEY_FILTER = "FILTER";
 
     private static final String KEY_SOURCE_FACING = "source_facing";
-    private static final String KEY_SIDES = "side_modes";
-    private static final String KEY_SAFE_NBT = "settings";
+    private static final String KEY_SETTINGS = "if_settings";
+    private static final String KEY_SIDE_INV = "side_inventory";
+    private static final String KEY_SIDE_TANK = "side_tank";
     private static final String KEY_ADDONS = "addons";
-
-    private static final Set<String> SAFE_KEYS = Set.of(
-        "redstoneMode", "redstoneControl", "showingArea", "showArea", "workArea", "range",
-        "pointer", "filter", "isWhitelist", "whitelist", "ignoreNbt", "exact", "slot",
-        "inputFluidTank", "miningDepth", "color", "workColor"
-    );
 
     @Override
     public ResourceLocation id() {
@@ -75,9 +89,18 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
         if (be == null) {
             return false;
         }
-        return ReflectiveBridge.isInstance(be, CLS_IF_MACHINE)
-            || ReflectiveBridge.isInstance(be, CLS_IF_AREA)
-            || be.getClass().getName().startsWith(PKG_IF_BLOCK);
+        return ReflectiveBridge.isInstance(be, CLS_MACHINE_SETTINGS)
+            || ReflectiveBridge.isInstance(be, CLS_IF_MACHINE)
+            || ReflectiveBridge.isInstance(be, CLS_IF_AREA);
+    }
+
+    @Override
+    public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
+        if (IConfigAdapter.super.isCompatibleNamespace(targetNamespace, sourceNamespace)) {
+            return true;
+        }
+        return ("industrialforegoing".equals(targetNamespace) || "industrialforegoingsouls".equals(targetNamespace))
+            && ("industrialforegoing".equals(sourceNamespace) || "industrialforegoingsouls".equals(sourceNamespace));
     }
 
     @Override
@@ -89,44 +112,51 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
 
-        Direction facing = resolveFacing(be, ctx);
+        Direction facing = TitaniumBaseAdapter.resolveFacing(be, ctx);
         if (facing != null) {
             payload.putString(KEY_SOURCE_FACING, facing.getSerializedName());
         }
 
-        // 1. Sided IO (defensive: some machines like breweries lack side config)
-        CompoundTag sideModes = readSideModes(be);
-        if (!sideModes.isEmpty()) {
-            payload.put(KEY_SIDES, sideModes);
-            summary.put("sides", String.valueOf(sideModes.size()));
+        // 1. Export real IMachineSettings tag (player is never touched by IF saveSettings impls)
+        CompoundTag rawSettings = saveMachineSettings(be);
+        CompoundTag sideInv = rawSettings.contains(IF_KEY_SIDE_INV, Tag.TAG_COMPOUND)
+            ? rawSettings.getCompound(IF_KEY_SIDE_INV).copy()
+            : TitaniumBaseAdapter.readComponentSides(be, "getMultiInventoryComponent", "getInventoryHandlers", true);
+        CompoundTag sideTank = rawSettings.contains(IF_KEY_SIDE_TANK, Tag.TAG_COMPOUND)
+            ? rawSettings.getCompound(IF_KEY_SIDE_TANK).copy()
+            : TitaniumBaseAdapter.readComponentSides(be, "getMultiTankComponent", "getTanks", false);
+
+        // Strip "augments" from inventory side map if present
+        sideInv.remove("augments");
+
+        if (!sideInv.isEmpty()) {
+            payload.put(KEY_SIDE_INV, sideInv);
+            summary.put("inv_sides", String.valueOf(sideInv.size()));
+        }
+        if (!sideTank.isEmpty()) {
+            payload.put(KEY_SIDE_TANK, sideTank);
+            summary.put("tank_sides", String.valueOf(sideTank.size()));
         }
 
-        // 2. Redstone / range / show-area / filter settings
-        CompoundTag safeNbt = new CompoundTag();
-        ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).ifPresent(full -> {
-            for (String key : SAFE_KEYS) {
-                if (!full.contains(key)) continue;
-                Tag tag = full.get(key);
-                // Never copy fluid tank contents from inputFluidTank if stored as FluidStack compound
-                if (key.equals("inputFluidTank")) continue;
-                if (tag != null) {
-                    safeNbt.put(key, tag.copy());
-                }
-            }
-        });
-        if (!safeNbt.isEmpty()) {
-            payload.put(KEY_SAFE_NBT, safeNbt);
-            summary.put("settings", String.valueOf(safeNbt.size()));
+        // Keep all other non-addon, non-side settings from IMachineSettings
+        CompoundTag settingsOnly = sanitizeSettingsTag(rawSettings);
+        if (!settingsOnly.isEmpty()) {
+            payload.put(KEY_SETTINGS, settingsOnly);
+            summary.put("settings", String.valueOf(settingsOnly.size()));
         }
 
-        // 3. Physical addons (Speed, Efficiency, Processing, Range)
-        Map<ResourceLocation, Integer> addons = readAddons(be);
+        // 2. Physical addons (distinct item IDs per tier in IF 1.21).
+        // Always record KEY_ADDONS (even empty {}) when the machine has an augment inventory so
+        // copying a 0-addon source onto a target with addons removes the extra addons.
         List<ConsumableRequirement> consumables = List.of();
-        if (!addons.isEmpty()) {
+        if (getAddonInventory(be) != null) {
+            Map<ResourceLocation, Integer> addons = readAddons(be);
             payload.put(KEY_ADDONS, UpgradeSyncHelper.saveCounts(addons));
-            consumables = UpgradeSyncHelper.buildRequirements(ADDON_PREFIX, addons);
-            int total = addons.values().stream().mapToInt(Integer::intValue).sum();
-            summary.put("addons", String.valueOf(total));
+            if (!addons.isEmpty()) {
+                consumables = UpgradeSyncHelper.buildRequirements(ADDON_PREFIX, addons);
+                int total = addons.values().stream().mapToInt(Integer::intValue).sum();
+                summary.put("addons", String.valueOf(total));
+            }
         }
 
         if (payload.isEmpty() || (payload.size() == 1 && payload.contains(KEY_SOURCE_FACING))) {
@@ -145,52 +175,69 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Industrial Foregoing target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not an Industrial Foregoing machine");
         }
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        boolean comparedAny = false;
 
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_FACING));
-        Direction tgtFacing = resolveFacing(be, ctx);
+        Direction tgtFacing = TitaniumBaseAdapter.resolveFacing(be, ctx);
 
-        if (payload.contains(KEY_SIDES, Tag.TAG_COMPOUND)) {
-            CompoundTag wantSides = payload.getCompound(KEY_SIDES);
-            CompoundTag curSides = readSideModes(be);
-            if (!curSides.isEmpty()) {
-                for (String handlerKey : wantSides.getAllKeys()) {
-                    if (!curSides.contains(handlerKey, Tag.TAG_COMPOUND)) continue;
-                    CompoundTag wantMap = wantSides.getCompound(handlerKey);
-                    CompoundTag curMap = curSides.getCompound(handlerKey);
-                    for (String dirKey : wantMap.getAllKeys()) {
-                        Direction raw = ReflectiveBridge.parseDirection(dirKey);
-                        if (raw == null) continue;
-                        Direction mapped = options.relativeFacing() ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
-                        if (mapped == null) continue;
-                        String wantMode = wantMap.getString(dirKey);
-                        String curMode = curMap.getString(mapped.getSerializedName());
-                        if (!curMode.isEmpty() && !curMode.equals(wantMode)) {
-                            changes.add(new ConfigDiff.DiffEntry(handlerKey + "." + mapped.getSerializedName(), curMode, wantMode));
-                        }
-                    }
-                }
-            }
+        CompoundTag currentRaw = saveMachineSettings(be);
+        CompoundTag curSideInv = currentRaw.contains(IF_KEY_SIDE_INV, Tag.TAG_COMPOUND)
+            ? currentRaw.getCompound(IF_KEY_SIDE_INV)
+            : TitaniumBaseAdapter.readComponentSides(be, "getMultiInventoryComponent", "getInventoryHandlers", true);
+        CompoundTag curSideTank = currentRaw.contains(IF_KEY_SIDE_TANK, Tag.TAG_COMPOUND)
+            ? currentRaw.getCompound(IF_KEY_SIDE_TANK)
+            : TitaniumBaseAdapter.readComponentSides(be, "getMultiTankComponent", "getTanks", false);
+
+        if (payload.contains(KEY_SIDE_INV, Tag.TAG_COMPOUND)) {
+            comparedAny |= TitaniumBaseAdapter.appendSideDiffs(
+                "item", payload.getCompound(KEY_SIDE_INV), curSideInv,
+                srcFacing, tgtFacing, options.relativeFacing(), changes
+            );
+        }
+        if (payload.contains(KEY_SIDE_TANK, Tag.TAG_COMPOUND)) {
+            comparedAny |= TitaniumBaseAdapter.appendSideDiffs(
+                "fluid", payload.getCompound(KEY_SIDE_TANK), curSideTank,
+                srcFacing, tgtFacing, options.relativeFacing(), changes
+            );
         }
 
-        if (payload.contains(KEY_SAFE_NBT, Tag.TAG_COMPOUND)) {
-            CompoundTag want = payload.getCompound(KEY_SAFE_NBT);
-            CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+        if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
+            CompoundTag want = sanitizeSettingsTag(payload.getCompound(KEY_SETTINGS));
+            CompoundTag cur = sanitizeSettingsTag(currentRaw);
             for (String key : want.getAllKeys()) {
-                if (!SAFE_KEYS.contains(key) || key.equals("inputFluidTank")) continue;
-                if (!cur.contains(key) || !cur.get(key).equals(want.get(key))) {
-                    changes.add(new ConfigDiff.DiffEntry(key, cur.contains(key) ? "current" : "unset", "blueprint"));
+                if (!cur.contains(key)) {
+                    // Skip machine-specific keys that do not apply to this machine type.
+                    continue;
+                }
+                comparedAny = true;
+                Tag wantVal = want.get(key);
+                Tag curVal = cur.get(key);
+                if (IF_KEY_REDSTONE.equals(key) && wantVal instanceof CompoundTag wc && curVal instanceof CompoundTag cc) {
+                    String wantAction = readRedstoneActionName(wc);
+                    String curAction = readRedstoneActionName(cc);
+                    if (!wantAction.isEmpty() && !wantAction.equals(curAction)) {
+                        changes.add(new ConfigDiff.DiffEntry(key, curAction, wantAction));
+                    }
+                    continue;
+                }
+                if (wantVal != null && !wantVal.equals(curVal)) {
+                    changes.add(new ConfigDiff.DiffEntry(key, formatSettingPreview(curVal), formatSettingPreview(wantVal)));
                 }
             }
         }
 
         if (payload.contains(KEY_ADDONS, Tag.TAG_COMPOUND) && getAddonInventory(be) != null) {
+            comparedAny = true;
             Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_ADDONS));
             Map<ResourceLocation, Integer> current = readAddons(be);
             IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
@@ -199,6 +246,9 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
             );
         }
 
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.incompatible("Industrial Foregoing target has no matching config fields");
+        }
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("Industrial Foregoing config matches");
         }
@@ -214,69 +264,132 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
     }
 
     @Override
-    public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+    public ApplyResult apply(
+        BrushContext ctx,
+        BrushConfigData data,
+        ApplyOptions options,
+        IConsumableProvider consumables
+    ) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Industrial Foregoing target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not an Industrial Foregoing machine");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_FACING));
-        Direction tgtFacing = resolveFacing(be, ctx);
+        Direction tgtFacing = TitaniumBaseAdapter.resolveFacing(be, ctx);
 
-        // 1. Sided IO
-        if (payload.contains(KEY_SIDES, Tag.TAG_COMPOUND)) {
-            if (writeSideModes(be, payload.getCompound(KEY_SIDES), srcFacing, tgtFacing, options.relativeFacing())) {
-                modified = true;
-            }
-        }
+        // 1. Apply virtual settings + sided IO via real IMachineSettings#loadSettings(null, tag).
+        // Seed applyTag with target's current saveSettings (minus MACHINE_ADDONS) so IF subclasses
+        // that read keys unconditionally (e.g. WA_spawnParticles, WA_showingArea, SelectedLevel,
+        // PB_OutputFilter) never reset uncopied fields to default values.
+        CompoundTag currentRaw = saveMachineSettings(be);
+        CompoundTag applyTag = currentRaw.copy();
+        applyTag.remove(IF_KEY_ADDONS);
 
-        // 2. Redstone / range / show-area / filter settings
-        if (payload.contains(KEY_SAFE_NBT, Tag.TAG_COMPOUND)) {
-            CompoundTag patch = new CompoundTag();
-            CompoundTag want = payload.getCompound(KEY_SAFE_NBT);
-            CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+        boolean virtualChanged = false;
+        if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
+            CompoundTag want = sanitizeSettingsTag(payload.getCompound(KEY_SETTINGS));
             for (String key : want.getAllKeys()) {
-                if (!SAFE_KEYS.contains(key) || key.equals("inputFluidTank")) continue;
-                Tag val = want.get(key);
-                if (val != null && (!cur.contains(key) || !cur.get(key).equals(val))) {
-                    patch.put(key, val.copy());
+                if (!currentRaw.contains(key)) {
+                    continue;
+                }
+                comparedAny = true;
+                Tag wantVal = want.get(key);
+                Tag curVal = currentRaw.get(key);
+                if (IF_KEY_REDSTONE.equals(key) && wantVal instanceof CompoundTag wc && curVal instanceof CompoundTag cc) {
+                    String wantAction = readRedstoneActionName(wc);
+                    String curAction = readRedstoneActionName(cc);
+                    if (!wantAction.isEmpty() && !wantAction.equals(curAction)) {
+                        CompoundTag mergedRedstone = cc.copy();
+                        mergedRedstone.getCompound("redstoneManager").putString("Name", wantAction);
+                        applyTag.put(IF_KEY_REDSTONE, mergedRedstone);
+                        virtualChanged = true;
+                    }
+                    continue;
+                }
+                if (wantVal != null && !wantVal.equals(curVal)) {
+                    applyTag.put(key, wantVal.copy());
+                    virtualChanged = true;
                 }
             }
-            if (!patch.isEmpty()) {
-                ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
-                modified = true;
+        }
+
+        if (payload.contains(KEY_SIDE_INV, Tag.TAG_COMPOUND)) {
+            CompoundTag mappedInv = TitaniumBaseAdapter.remapSidesTag(
+                payload.getCompound(KEY_SIDE_INV), srcFacing, tgtFacing, options.relativeFacing()
+            );
+            CompoundTag curInv = currentRaw.contains(IF_KEY_SIDE_INV, Tag.TAG_COMPOUND)
+                ? currentRaw.getCompound(IF_KEY_SIDE_INV).copy()
+                : new CompoundTag();
+            if (hasCommonSideHandler(curInv, mappedInv)) {
+                comparedAny = true;
+            }
+            if (mergeExistingSides(curInv, mappedInv)) {
+                applyTag.put(IF_KEY_SIDE_INV, curInv);
+                virtualChanged = true;
             }
         }
 
-        // 3. Physical addons via UpgradeSyncHelper (anti-dupe)
-        if (options.applyConsumables() && !options.dryRun() && payload.contains(KEY_ADDONS, Tag.TAG_COMPOUND)) {
+        if (payload.contains(KEY_SIDE_TANK, Tag.TAG_COMPOUND)) {
+            CompoundTag mappedTank = TitaniumBaseAdapter.remapSidesTag(
+                payload.getCompound(KEY_SIDE_TANK), srcFacing, tgtFacing, options.relativeFacing()
+            );
+            CompoundTag curTank = currentRaw.contains(IF_KEY_SIDE_TANK, Tag.TAG_COMPOUND)
+                ? currentRaw.getCompound(IF_KEY_SIDE_TANK).copy()
+                : new CompoundTag();
+            if (hasCommonSideHandler(curTank, mappedTank)) {
+                comparedAny = true;
+            }
+            if (mergeExistingSides(curTank, mappedTank)) {
+                applyTag.put(IF_KEY_SIDE_TANK, curTank);
+                virtualChanged = true;
+            }
+        }
+
+        if (virtualChanged) {
+            applyTag.remove(IF_KEY_ADDONS);
+            loadMachineSettings(be, applyTag);
+            modified = true;
+        }
+
+        // 2. Physical addons via UpgradeSyncHelper (Pass 1 extracts excess/old tier before Pass 2 inserts new tier)
+        if (payload.contains(KEY_ADDONS, Tag.TAG_COMPOUND)) {
             Object inv = getAddonInventory(be);
             if (inv != null) {
-                Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_ADDONS));
-                Map<ResourceLocation, Integer> current = readAddons(be);
-                if (UpgradeSyncHelper.syncUpgrades(
-                    ADDON_PREFIX,
-                    desired,
-                    current,
-                    consumables,
-                    (id, stack) -> insertAddon(inv, stack),
-                    (id, max) -> extractAddon(inv, id, max),
-                    missing
-                )) {
-                    modified = true;
+                comparedAny = true;
+                if (options.applyConsumables() && !options.dryRun()) {
+                    Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_ADDONS));
+                    Map<ResourceLocation, Integer> current = readAddons(be);
+                    if (UpgradeSyncHelper.syncUpgrades(
+                        ADDON_PREFIX,
+                        desired,
+                        current,
+                        consumables,
+                        (id, stack) -> insertAddon(be, inv, stack),
+                        (id, max) -> extractAddon(inv, id, max),
+                        missing
+                    )) {
+                        modified = true;
+                    }
                 }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) {
+            return ApplyResult.incompatible("Industrial Foregoing target has no matching config fields");
+        }
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("Industrial Foregoing config unchanged");
         }
-        ReflectiveBridge.invoke(be, "syncObject", new Class<?>[]{Object.class}, be);
-        markDirtyAndSync(ctx);
+        TitaniumBaseAdapter.syncTitaniumTile(be, ctx);
         if (!missing.isEmpty()) {
             return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied IF config (missing addons)");
         }
@@ -299,98 +412,112 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
             (id, max) -> extractAddon(inv, id, max)
         );
         if (!extracted.isEmpty()) {
-            ReflectiveBridge.invoke(be, "syncObject", new Class<?>[]{Object.class}, be);
-            markDirtyAndSync(ctx);
+            TitaniumBaseAdapter.syncTitaniumTile(be, ctx);
         }
         return extracted;
     }
 
-    private static @Nullable Direction resolveFacing(BlockEntity be, BrushContext ctx) {
-        Object dir = ReflectiveBridge.invoke(be, "getFacingDirection").orElse(null);
-        if (dir instanceof Direction d) {
-            return d;
+    /**
+     * Strips {@code MACHINE_ADDONS} and side-IO maps so {@link #KEY_SETTINGS} holds only pure
+     * virtual settings suitable for diffing and merging.
+     */
+    public static CompoundTag sanitizeSettingsTag(CompoundTag raw) {
+        CompoundTag clean = new CompoundTag();
+        if (raw == null) {
+            return clean;
         }
-        return ctx.targetHorizontalFacing().orElse(null);
-    }
-
-    private static CompoundTag readSideModes(BlockEntity be) {
-        CompoundTag out = new CompoundTag();
-        Object handlersObj = ReflectiveBridge.getField(be, "sideConfig").orElse(null);
-        if (handlersObj == null) {
-            handlersObj = ReflectiveBridge.invoke(be, "getFacingHandler").orElse(null);
-        }
-        if (handlersObj instanceof Map<?, ?> map) {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                Object handler = entry.getValue();
-                if (handler == null) continue;
-                Object modesObj = ReflectiveBridge.invoke(handler, "getFacingModes").orElse(null);
-                if (modesObj instanceof Map<?, ?> modes) {
-                    CompoundTag sideTag = new CompoundTag();
-                    for (Map.Entry<?, ?> me : modes.entrySet()) {
-                        if (me.getKey() instanceof Enum<?> sideEnum && me.getValue() instanceof Enum<?> modeEnum) {
-                            sideTag.putString(sideEnum.name().toLowerCase(), modeEnum.name());
-                        }
-                    }
-                    if (!sideTag.isEmpty()) {
-                        out.put(String.valueOf(entry.getKey()), sideTag);
-                    }
-                }
+        for (String key : raw.getAllKeys()) {
+            if (IF_KEY_ADDONS.equals(key) || IF_KEY_SIDE_INV.equals(key) || IF_KEY_SIDE_TANK.equals(key)) {
+                continue;
+            }
+            Tag tag = raw.get(key);
+            if (tag != null) {
+                clean.put(key, tag.copy());
             }
         }
-        return out;
+        return clean;
     }
 
-    private static boolean writeSideModes(
-        BlockEntity be,
-        CompoundTag wantSides,
-        @Nullable Direction srcFacing,
-        @Nullable Direction tgtFacing,
-        boolean relativeFacing
-    ) {
-        Object handlersObj = ReflectiveBridge.getField(be, "sideConfig").orElse(null);
-        if (handlersObj == null) {
-            handlersObj = ReflectiveBridge.invoke(be, "getFacingHandler").orElse(null);
+    private static boolean hasCommonSideHandler(CompoundTag targetSides, CompoundTag desiredSides) {
+        for (String handlerName : desiredSides.getAllKeys()) {
+            if (targetSides.contains(handlerName, Tag.TAG_COMPOUND)
+                && desiredSides.contains(handlerName, Tag.TAG_COMPOUND)) {
+                return true;
+            }
         }
-        if (!(handlersObj instanceof Map<?, ?> map)) {
-            return false;
-        }
-        boolean changed = false;
-        for (Map.Entry<?, ?> entry : map.entrySet()) {
-            String key = String.valueOf(entry.getKey());
-            if (!wantSides.contains(key, Tag.TAG_COMPOUND)) continue;
-            Object handler = entry.getValue();
-            if (handler == null) continue;
-            Object modesObj = ReflectiveBridge.invoke(handler, "getFacingModes").orElse(null);
-            if (!(modesObj instanceof Map<?, ?> modes) || modes.isEmpty()) continue;
+        return false;
+    }
 
-            CompoundTag sideTag = wantSides.getCompound(key);
-            for (String dirKey : sideTag.getAllKeys()) {
-                Direction raw = ReflectiveBridge.parseDirection(dirKey);
-                if (raw == null) continue;
-                Direction target = relativeFacing ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
-                if (target == null) continue;
-                String wantModeName = sideTag.getString(dirKey);
-                for (Map.Entry<?, ?> me : modes.entrySet()) {
-                    if (!(me.getKey() instanceof Enum<?> sideEnum) || !(me.getValue() instanceof Enum<?> curMode)) continue;
-                    if (!sideEnum.name().equalsIgnoreCase(target.getSerializedName())) continue;
-                    Object wantMode = ReflectiveBridge.findEnumConstant(curMode.getDeclaringClass(), wantModeName).orElse(null);
-                    if (wantMode != null && wantMode != curMode) {
-                        ReflectiveBridge.invokeAny(handler, "setFacingMode", sideEnum, wantMode);
-                        changed = true;
-                    }
-                    break;
+    private static boolean mergeExistingSides(CompoundTag targetSides, CompoundTag desiredSides) {
+        boolean changed = false;
+        for (String handlerName : desiredSides.getAllKeys()) {
+            if (!targetSides.contains(handlerName, Tag.TAG_COMPOUND)
+                || !desiredSides.contains(handlerName, Tag.TAG_COMPOUND)) {
+                continue;
+            }
+            CompoundTag tgtMap = targetSides.getCompound(handlerName);
+            CompoundTag wantMap = desiredSides.getCompound(handlerName);
+            for (String sideName : wantMap.getAllKeys()) {
+                if (!tgtMap.contains(sideName, Tag.TAG_STRING)) {
+                    continue;
+                }
+                String wantMode = wantMap.getString(sideName);
+                String curMode = tgtMap.getString(sideName);
+                if (!curMode.equals(wantMode)) {
+                    tgtMap.putString(sideName, wantMode);
+                    changed = true;
                 }
             }
         }
         return changed;
     }
 
-    private static @Nullable Object getAddonInventory(BlockEntity be) {
+    private static String readRedstoneActionName(CompoundTag redstoneTag) {
+        if (redstoneTag.contains("redstoneManager", Tag.TAG_COMPOUND)) {
+            return redstoneTag.getCompound("redstoneManager").getString("Name");
+        }
+        return "";
+    }
+
+    private static String formatSettingPreview(@Nullable Tag tag) {
+        if (tag == null) {
+            return "unset";
+        }
+        if (tag instanceof CompoundTag c && c.contains("redstoneManager", Tag.TAG_COMPOUND)) {
+            return c.getCompound("redstoneManager").getString("Name");
+        }
+        String text = tag.getAsString();
+        return text.length() > 24 ? "configured" : text;
+    }
+
+    private static CompoundTag saveMachineSettings(BlockEntity be) {
+        CompoundTag tag = new CompoundTag();
+        ReflectiveBridge.invoke(
+            be, "saveSettings", new Class<?>[]{Player.class, CompoundTag.class}, null, tag
+        );
+        return tag;
+    }
+
+    private static void loadMachineSettings(BlockEntity be, CompoundTag tag) {
+        ReflectiveBridge.invoke(
+            be, "loadSettings", new Class<?>[]{Player.class, CompoundTag.class}, null, tag
+        );
+    }
+
+    @Nullable
+    private static Object getAddonInventory(BlockEntity be) {
         Object comp = ReflectiveBridge.invoke(be, "getAugmentInventory").orElse(null);
         if (comp != null) {
             return comp;
         }
         return ReflectiveBridge.getField(be, "augmentInventory").orElse(null);
+    }
+
+    private static boolean canAcceptAddon(BlockEntity be, ItemStack stack) {
+        Optional<Object> res = ReflectiveBridge.invoke(
+            be, "canAcceptAugment", new Class<?>[]{ItemStack.class}, stack
+        );
+        return res.map(v -> ReflectiveBridge.asBoolean(v, false)).orElse(true);
     }
 
     private static Map<ResourceLocation, Integer> readAddons(BlockEntity be) {
@@ -401,7 +528,7 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
         }
         int slots = ReflectiveBridge.asInt(ReflectiveBridge.invoke(inv, "getSlots").orElse(0), 0);
         for (int i = 0; i < slots; i++) {
-            Object stackObj = ReflectiveBridge.invokeAny(inv, "getStackInSlot", i).orElse(null);
+            Object stackObj = ReflectiveBridge.invoke(inv, "getStackInSlot", new Class<?>[]{int.class}, i).orElse(null);
             if (stackObj instanceof ItemStack stack && !stack.isEmpty()) {
                 ResourceLocation id = ReflectiveBridge.itemId(stack);
                 if (id != null) {
@@ -412,34 +539,44 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
         return counts;
     }
 
-    private static int insertAddon(Object inv, ItemStack stack) {
-        if (stack.isEmpty()) return 0;
+    private static int insertAddon(BlockEntity be, Object inv, ItemStack stack) {
+        if (stack.isEmpty()) {
+            return 0;
+        }
         int slots = ReflectiveBridge.asInt(ReflectiveBridge.invoke(inv, "getSlots").orElse(0), 0);
         int original = stack.getCount();
         ItemStack remaining = stack.copy();
         for (int i = 0; i < slots && !remaining.isEmpty(); i++) {
+            ItemStack single = remaining.copyWithCount(1);
+            single.getItem().verifyComponentsAfterLoad(single);
+            if (!canAcceptAddon(be, single)) {
+                break;
+            }
             Object res = ReflectiveBridge.invoke(
-                inv, "insertItem", new Class<?>[]{int.class, ItemStack.class, boolean.class}, i, remaining, false
+                inv, "insertItem", new Class<?>[]{int.class, ItemStack.class, boolean.class}, i, single, false
             ).orElse(null);
-            if (res instanceof ItemStack left) {
-                remaining = left;
+            if (res instanceof ItemStack left && left.isEmpty()) {
+                remaining.shrink(1);
             }
         }
         return original - remaining.getCount();
     }
 
     private static ItemStack extractAddon(Object inv, ResourceLocation itemId, int maxCount) {
-        if (maxCount <= 0) return ItemStack.EMPTY;
+        if (maxCount <= 0) {
+            return ItemStack.EMPTY;
+        }
         int slots = ReflectiveBridge.asInt(ReflectiveBridge.invoke(inv, "getSlots").orElse(0), 0);
         ItemStack acc = ItemStack.EMPTY;
         int needed = maxCount;
         for (int i = 0; i < slots && needed > 0; i++) {
-            Object stackObj = ReflectiveBridge.invokeAny(inv, "getStackInSlot", i).orElse(null);
+            Object stackObj = ReflectiveBridge.invoke(inv, "getStackInSlot", new Class<?>[]{int.class}, i).orElse(null);
             if (!(stackObj instanceof ItemStack stack) || stack.isEmpty() || !itemId.equals(ReflectiveBridge.itemId(stack))) {
                 continue;
             }
             Object extObj = ReflectiveBridge.invoke(
-                inv, "extractItem", new Class<?>[]{int.class, int.class, boolean.class}, i, Math.min(needed, stack.getCount()), false
+                inv, "extractItem", new Class<?>[]{int.class, int.class, boolean.class},
+                i, Math.min(needed, stack.getCount()), false
             ).orElse(ItemStack.EMPTY);
             if (extObj instanceof ItemStack ext && !ext.isEmpty()) {
                 if (acc.isEmpty()) {

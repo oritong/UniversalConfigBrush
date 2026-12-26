@@ -53,6 +53,16 @@ public final class RedstoneConfigAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean isCompatibleTarget(BrushContext targetCtx, BrushConfigData data) {
+        if (!IConfigAdapter.super.isCompatibleTarget(targetCtx, data)) {
+            return false;
+        }
+        String targetKind = classify(targetCtx.state());
+        String sourceKind = data.virtualPayload().getString(KEY_KIND);
+        return targetKind != null && targetKind.equals(sourceKind);
+    }
+
+    @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
         String kind = classify(ctx.state());
         if (kind == null) {
@@ -63,23 +73,18 @@ public final class RedstoneConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
-        String targetKind = classify(ctx.state());
-        if (targetKind == null) {
-            return ConfigDiff.incompatible("Target is not a supported redstone block");
-        }
-        if (!ID.equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data)) {
             return ConfigDiff.incompatible("Incompatible config for redstone block");
         }
-
+        String targetKind = classify(ctx.state());
         CompoundTag payload = data.virtualPayload();
-        String sourceKind = payload.getString(KEY_KIND);
-        if (!targetKind.equals(sourceKind)) {
-            return ConfigDiff.incompatible("Mismatched redstone block type (" + sourceKind + " -> " + targetKind + ")");
-        }
 
         BlockState state = ctx.state();
         return switch (targetKind) {
             case KIND_REPEATER -> {
+                if (!payload.contains(KEY_DELAY)) {
+                    yield ConfigDiff.incompatible("Missing repeater delay field");
+                }
                 int current = state.getValue(RepeaterBlock.DELAY);
                 int desired = clamp(payload.getInt(KEY_DELAY), 1, 4);
                 if (current == desired) {
@@ -91,6 +96,9 @@ public final class RedstoneConfigAdapter implements IConfigAdapter {
                 );
             }
             case KIND_COMPARATOR -> {
+                if (!payload.contains(KEY_MODE)) {
+                    yield ConfigDiff.incompatible("Missing comparator mode field");
+                }
                 ComparatorMode current = state.getValue(ComparatorBlock.MODE);
                 ComparatorMode desired = parseComparatorMode(payload.getString(KEY_MODE));
                 if (current == desired) {
@@ -102,6 +110,9 @@ public final class RedstoneConfigAdapter implements IConfigAdapter {
                 );
             }
             case KIND_NOTEBLOCK -> {
+                if (!payload.contains(KEY_NOTE)) {
+                    yield ConfigDiff.incompatible("Missing note block pitch field");
+                }
                 int current = state.getValue(NoteBlock.NOTE);
                 int desired = clamp(payload.getInt(KEY_NOTE), 0, 24);
                 if (current == desired) {
@@ -118,37 +129,41 @@ public final class RedstoneConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
-        String targetKind = classify(ctx.state());
-        if (targetKind == null) {
-            return ApplyResult.incompatible("Target is not a supported redstone block");
-        }
-        if (!ID.equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data)) {
             return ApplyResult.incompatible("Incompatible config for redstone block");
         }
-
+        String targetKind = classify(ctx.state());
         CompoundTag payload = data.virtualPayload();
-        String sourceKind = payload.getString(KEY_KIND);
-        if (!targetKind.equals(sourceKind)) {
-            return ApplyResult.incompatible("Mismatched redstone block type (" + sourceKind + " -> " + targetKind + ")");
-        }
 
         BlockState state = ctx.state();
         BlockState updated = switch (targetKind) {
             case KIND_REPEATER -> {
+                if (!payload.contains(KEY_DELAY)) {
+                    yield null;
+                }
                 int desired = clamp(payload.getInt(KEY_DELAY), 1, 4);
                 yield state.setValue(RepeaterBlock.DELAY, desired);
             }
             case KIND_COMPARATOR -> {
+                if (!payload.contains(KEY_MODE)) {
+                    yield null;
+                }
                 ComparatorMode desired = parseComparatorMode(payload.getString(KEY_MODE));
                 yield state.setValue(ComparatorBlock.MODE, desired);
             }
             case KIND_NOTEBLOCK -> {
+                if (!payload.contains(KEY_NOTE)) {
+                    yield null;
+                }
                 int desired = clamp(payload.getInt(KEY_NOTE), 0, 24);
                 yield state.setValue(NoteBlock.NOTE, desired);
             }
-            default -> state;
+            default -> null;
         };
 
+        if (updated == null) {
+            return ApplyResult.incompatible("Missing redstone block configuration field");
+        }
         if (updated.equals(state)) {
             return ApplyResult.noChange("Redstone block state unchanged");
         }

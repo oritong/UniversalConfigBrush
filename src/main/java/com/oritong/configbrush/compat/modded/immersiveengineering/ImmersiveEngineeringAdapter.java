@@ -107,12 +107,16 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Immersive Engineering target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a configurable Immersive Engineering block");
         }
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_FACING));
         Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
@@ -126,20 +130,30 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
                 if (mapped == null) continue;
                 Object curObj = ReflectiveBridge.invoke(be, "getSideConfig", new Class<?>[]{Direction.class}, mapped).orElse(null);
                 String want = sides.getString(key);
-                if (curObj instanceof Enum<?> curEnum && !curEnum.name().equalsIgnoreCase(want)) {
-                    changes.add(new ConfigDiff.DiffEntry("io." + mapped.getSerializedName(), curEnum.name(), want));
+                if (curObj instanceof Enum<?> curEnum) {
+                    comparedAny = true;
+                    if (!curEnum.name().equalsIgnoreCase(want)) {
+                        changes.add(new ConfigDiff.DiffEntry("io." + mapped.getSerializedName(), curEnum.name(), want));
+                    }
                 }
             }
         }
 
         if (payload.contains(KEY_RS_INVERTED) && ReflectiveBridge.isInstance(be, CLS_REDSTONE_CTRL)) {
-            boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isRSInverted").orElse(false), false);
-            boolean want = payload.getBoolean(KEY_RS_INVERTED);
-            if (cur != want) {
-                changes.add(new ConfigDiff.DiffEntry("rs_inverted", String.valueOf(cur), String.valueOf(want)));
+            Optional<Object> curOpt = ReflectiveBridge.invoke(be, "isRSInverted");
+            if (curOpt.isPresent()) {
+                comparedAny = true;
+                boolean cur = ReflectiveBridge.asBoolean(curOpt.get(), false);
+                boolean want = payload.getBoolean(KEY_RS_INVERTED);
+                if (cur != want) {
+                    changes.add(new ConfigDiff.DiffEntry("rs_inverted", String.valueOf(cur), String.valueOf(want)));
+                }
             }
         }
 
+        if (!comparedAny) {
+            return ConfigDiff.incompatible("Immersive Engineering target has no matching config fields");
+        }
         if (changes.isEmpty()) {
             return ConfigDiff.noChange("Immersive Engineering config matches");
         }
@@ -148,13 +162,17 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Immersive Engineering target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a configurable Immersive Engineering block");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
 
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_FACING));
         Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
@@ -169,22 +187,32 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
                 if (mapped == null) continue;
                 Object wantEnum = ReflectiveBridge.findEnumConstant(ioClass, sides.getString(key)).orElse(null);
                 Object curObj = ReflectiveBridge.invoke(be, "getSideConfig", new Class<?>[]{Direction.class}, mapped).orElse(null);
-                if (wantEnum != null && wantEnum != curObj) {
-                    ReflectiveBridge.invoke(be, "setSideConfig", new Class<?>[]{Direction.class, ioClass}, mapped, wantEnum);
-                    modified = true;
+                if (wantEnum != null && curObj != null) {
+                    comparedAny = true;
+                    if (wantEnum != curObj) {
+                        ReflectiveBridge.invoke(be, "setSideConfig", new Class<?>[]{Direction.class, ioClass}, mapped, wantEnum);
+                        modified = true;
+                    }
                 }
             }
         }
 
         if (payload.contains(KEY_RS_INVERTED) && ReflectiveBridge.isInstance(be, CLS_REDSTONE_CTRL)) {
-            boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isRSInverted").orElse(false), false);
-            boolean want = payload.getBoolean(KEY_RS_INVERTED);
-            if (cur != want) {
-                ReflectiveBridge.invokeAny(be, "setRSInverted", want);
-                modified = true;
+            Optional<Object> curOpt = ReflectiveBridge.invoke(be, "isRSInverted");
+            if (curOpt.isPresent()) {
+                comparedAny = true;
+                boolean cur = ReflectiveBridge.asBoolean(curOpt.get(), false);
+                boolean want = payload.getBoolean(KEY_RS_INVERTED);
+                if (cur != want) {
+                    ReflectiveBridge.invokeAny(be, "setRSInverted", want);
+                    modified = true;
+                }
             }
         }
 
+        if (!comparedAny && !modified) {
+            return ApplyResult.incompatible("Immersive Engineering target has no matching config fields");
+        }
         if (!modified) {
             return ApplyResult.noChange("Immersive Engineering config unchanged");
         }

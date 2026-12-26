@@ -77,6 +77,17 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         "minecraft:custom_name"
     );
 
+    private static final Set<String> AE2_ECOSYSTEM_NAMESPACES = Set.of(
+        "ae2",
+        "extendedae",
+        "advancedae",
+        "megacells",
+        "appflux",
+        "appmek",
+        "expatternprovider",
+        "ae2wtlib"
+    );
+
     @Override
     public ResourceLocation id() {
         return ID;
@@ -91,6 +102,33 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
     public boolean supports(BrushContext ctx) {
         Object target = resolveTarget(ctx);
         return target != null && isConfigurableTarget(target);
+    }
+
+    @Override
+    public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
+        if (IConfigAdapter.super.isCompatibleNamespace(targetNamespace, sourceNamespace)) {
+            return true;
+        }
+        return AE2_ECOSYSTEM_NAMESPACES.contains(targetNamespace)
+            && AE2_ECOSYSTEM_NAMESPACES.contains(sourceNamespace);
+    }
+
+    @Override
+    public boolean isCompatibleTarget(BrushContext targetCtx, BrushConfigData data) {
+        if (targetCtx == null || data == null || !id().equals(data.adapterId())) {
+            return false;
+        }
+        Object target = resolveTarget(targetCtx);
+        if (target == null || !isConfigurableTarget(target)) {
+            return false;
+        }
+        if (isCompatibleNamespace(targetCtx.blockId().getNamespace(), data.sourceBlockId().getNamespace())) {
+            return true;
+        }
+        // Allow third-party AE2 addons that implement real AE2 host interfaces.
+        return ReflectiveBridge.isInstance(target, CLS_AE_BASE_BE)
+            || ReflectiveBridge.isInstance(target, CLS_AE_BASE_PART)
+            || ReflectiveBridge.isInstance(target, CLS_CONFIGURABLE);
     }
 
     @Override
@@ -134,13 +172,15 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         }
 
         // 5. Physical upgrade cards (always handled outside Memory Card import)
-        Map<ResourceLocation, Integer> upgrades = readUpgrades(target);
         List<ConsumableRequirement> consumables = List.of();
-        if (!upgrades.isEmpty()) {
+        if (ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)) {
+            Map<ResourceLocation, Integer> upgrades = readUpgrades(target);
             payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
-            consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
-            int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
-            summary.put("cards", String.valueOf(total));
+            if (!upgrades.isEmpty()) {
+                consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
+                int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
+                summary.put("cards", String.valueOf(total));
+            }
         }
 
         if (payload.isEmpty()) {
@@ -159,6 +199,9 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible AE2 configuration target");
+        }
         Object target = resolveTarget(ctx);
         if (target == null) {
             return ConfigDiff.incompatible("Not a configurable AE2 block or cable part");
@@ -166,12 +209,14 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains(KEY_SETTINGS) && ReflectiveBridge.isInstance(target, CLS_CONFIGURABLE)) {
             Map<String, String> current = readSettings(target);
             CompoundTag desiredTag = payload.getCompound(KEY_SETTINGS);
             for (String key : new TreeSet<>(desiredTag.getAllKeys())) {
                 if (!current.containsKey(key)) continue;
+                comparedAny = true;
                 String want = desiredTag.getString(key);
                 String have = current.get(key);
                 if (!want.equals(have)) {
@@ -181,6 +226,7 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         }
 
         if (payload.contains(KEY_PRIORITY) && ReflectiveBridge.isInstance(target, CLS_PRIORITY_HOST)) {
+            comparedAny = true;
             int cur = ReflectiveBridge.asInt(ReflectiveBridge.invoke(target, "getPriority").orElse(0), 0);
             int want = payload.getInt(KEY_PRIORITY);
             if (cur != want) {
@@ -191,12 +237,15 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         if (payload.contains(KEY_CONFIG_INV) && ReflectiveBridge.isInstance(target, CLS_CONFIG_INV_HOST)) {
             CompoundTag curInv = writeConfigInv(target, ctx.level().registryAccess());
             CompoundTag wantInv = payload.getCompound(KEY_CONFIG_INV);
-            if (curInv != null && !curInv.equals(wantInv)) {
-                changes.add(new ConfigDiff.DiffEntry("config_filter", "current", "blueprint"));
+            if (curInv != null) {
+                comparedAny = true;
+                if (!curInv.equals(wantInv)) {
+                    changes.add(new ConfigDiff.DiffEntry("config_filter", "current", "blueprint"));
+                }
             }
         }
 
-        if (payload.contains(KEY_MEMORY_CARD, Tag.TAG_COMPOUND)) {
+        if (payload.contains(KEY_MEMORY_CARD, Tag.TAG_COMPOUND) && supportsMemoryCardApi(target)) {
             CompoundTag wantCard = sanitizeMemoryCardTag(payload.getCompound(KEY_MEMORY_CARD));
             CompoundTag curCard = exportMemoryCardTag(target, ctx.level().registryAccess());
             for (String key : new TreeSet<>(wantCard.getAllKeys())) {
@@ -206,14 +255,22 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
                     || key.equals("ae2:exported_config_inv")) {
                     continue;
                 }
-                if (curCard == null || !curCard.contains(key) || !curCard.get(key).equals(wantCard.get(key))) {
+                if (curCard != null && curCard.contains(key)) {
+                    comparedAny = true;
+                    if (!curCard.get(key).equals(wantCard.get(key))) {
+                        String label = key.contains(":") ? key.substring(key.indexOf(':') + 1) : key;
+                        changes.add(new ConfigDiff.DiffEntry(label, "current", "blueprint"));
+                    }
+                } else {
                     String label = key.contains(":") ? key.substring(key.indexOf(':') + 1) : key;
-                    changes.add(new ConfigDiff.DiffEntry(label, curCard != null && curCard.contains(key) ? "current" : "unset", "blueprint"));
+                    changes.add(new ConfigDiff.DiffEntry(label, "unset", "blueprint"));
+                    comparedAny = true;
                 }
             }
         }
 
         if (payload.contains(KEY_UPGRADES) && ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)) {
+            comparedAny = true;
             Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
             Map<ResourceLocation, Integer> current = readUpgrades(target);
             IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
@@ -229,6 +286,9 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
             );
         }
 
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.incompatible("AE2 target has no matching config fields");
+        }
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("AE2 configuration already matches");
         }
@@ -245,6 +305,9 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible AE2 configuration target");
+        }
         Object target = resolveTarget(ctx);
         if (target == null) {
             return ApplyResult.incompatible("Not a configurable AE2 block or cable part");
@@ -252,13 +315,17 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         // 1. Native AE2 Memory Card import (player = null -> zero chat spam & zero upgrade mutation)
         if (payload.contains(KEY_MEMORY_CARD, Tag.TAG_COMPOUND) && supportsMemoryCardApi(target)) {
             CompoundTag sanitized = sanitizeMemoryCardTag(payload.getCompound(KEY_MEMORY_CARD));
-            if (!sanitized.isEmpty() && importMemoryCardTag(target, sanitized, ctx.level().registryAccess())) {
-                modified = true;
+            if (!sanitized.isEmpty()) {
+                comparedAny = true;
+                if (importMemoryCardTag(target, sanitized, ctx.level().registryAccess())) {
+                    modified = true;
+                }
             }
         }
 
@@ -266,20 +333,26 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         if (payload.contains(KEY_SETTINGS) && ReflectiveBridge.isInstance(target, CLS_CONFIGURABLE)) {
             Object mgr = ReflectiveBridge.invoke(target, "getConfigManager").orElse(null);
             if (mgr != null) {
+                Map<String, String> currentSettings = readSettings(target);
                 CompoundTag tag = payload.getCompound(KEY_SETTINGS);
                 Map<String, String> importMap = new LinkedHashMap<>();
                 for (String key : tag.getAllKeys()) {
-                    importMap.put(key, tag.getString(key));
+                    if (currentSettings.containsKey(key)) {
+                        importMap.put(key, tag.getString(key));
+                    }
                 }
-                if (!importMap.isEmpty()
-                    && ReflectiveBridge.asBoolean(ReflectiveBridge.invokeAny(mgr, "importSettings", importMap).orElse(false), false)) {
-                    modified = true;
+                if (!importMap.isEmpty()) {
+                    comparedAny = true;
+                    if (ReflectiveBridge.asBoolean(ReflectiveBridge.invokeAny(mgr, "importSettings", importMap).orElse(false), false)) {
+                        modified = true;
+                    }
                 }
             }
         }
 
         // 3. Priority
         if (payload.contains(KEY_PRIORITY) && ReflectiveBridge.isInstance(target, CLS_PRIORITY_HOST)) {
+            comparedAny = true;
             int cur = ReflectiveBridge.asInt(ReflectiveBridge.invoke(target, "getPriority").orElse(0), 0);
             int want = payload.getInt(KEY_PRIORITY);
             if (cur != want) {
@@ -290,33 +363,39 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
 
         // 4. ConfigInventory ghost filters (pure virtual)
         if (payload.contains(KEY_CONFIG_INV) && ReflectiveBridge.isInstance(target, CLS_CONFIG_INV_HOST)) {
+            comparedAny = true;
             if (readConfigInv(target, payload.getCompound(KEY_CONFIG_INV), ctx.level().registryAccess())) {
                 modified = true;
             }
         }
 
         // 5. Physical upgrade cards (anti-dupe, real delta accounting)
-        if (options.applyConsumables() && !options.dryRun()
-            && payload.contains(KEY_UPGRADES) && ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)) {
+        if (payload.contains(KEY_UPGRADES) && ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)) {
             Object upgradeInv = ReflectiveBridge.invoke(target, "getUpgrades").orElse(null);
             if (upgradeInv != null) {
-                Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
-                Map<ResourceLocation, Integer> current = readUpgrades(target);
-                boolean cardChanged = UpgradeSyncHelper.syncUpgrades(
-                    UPGRADE_PREFIX,
-                    desired,
-                    current,
-                    consumables,
-                    (itemId, stack) -> insertCard(upgradeInv, stack),
-                    (itemId, maxCount) -> extractCard(upgradeInv, itemId, maxCount),
-                    missing
-                );
-                if (cardChanged) {
-                    modified = true;
+                comparedAny = true;
+                if (options.applyConsumables() && !options.dryRun()) {
+                    Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
+                    Map<ResourceLocation, Integer> current = readUpgrades(target);
+                    boolean cardChanged = UpgradeSyncHelper.syncUpgrades(
+                        UPGRADE_PREFIX,
+                        desired,
+                        current,
+                        consumables,
+                        (itemId, stack) -> insertCard(upgradeInv, stack),
+                        (itemId, maxCount) -> extractCard(upgradeInv, itemId, maxCount),
+                        missing
+                    );
+                    if (cardChanged) {
+                        modified = true;
+                    }
                 }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) {
+            return ApplyResult.incompatible("AE2 target has no matching config fields");
+        }
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("AE2 configuration unchanged");
         }

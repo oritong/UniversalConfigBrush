@@ -112,18 +112,25 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
         }
 
         // 3. Physical storage & utility upgrades
-        Map<ResourceLocation, Integer> storageUpgrades = readHandlerUpgrades(getStorageUpgrades(be));
-        if (!storageUpgrades.isEmpty()) {
+        int totalUpgrades = 0;
+        Object storageInv = getStorageUpgrades(be);
+        if (storageInv != null) {
+            Map<ResourceLocation, Integer> storageUpgrades = readHandlerUpgrades(storageInv);
             payload.put(KEY_STORAGE_UPGRADES, UpgradeSyncHelper.saveCounts(storageUpgrades));
-            consumables.addAll(UpgradeSyncHelper.buildRequirements(STORAGE_PREFIX, storageUpgrades));
+            if (!storageUpgrades.isEmpty()) {
+                consumables.addAll(UpgradeSyncHelper.buildRequirements(STORAGE_PREFIX, storageUpgrades));
+                totalUpgrades += storageUpgrades.values().stream().mapToInt(Integer::intValue).sum();
+            }
         }
-        Map<ResourceLocation, Integer> utilityUpgrades = readHandlerUpgrades(getUtilityUpgrades(be));
-        if (!utilityUpgrades.isEmpty()) {
+        Object utilityInv = getUtilityUpgrades(be);
+        if (utilityInv != null) {
+            Map<ResourceLocation, Integer> utilityUpgrades = readHandlerUpgrades(utilityInv);
             payload.put(KEY_UTILITY_UPGRADES, UpgradeSyncHelper.saveCounts(utilityUpgrades));
-            consumables.addAll(UpgradeSyncHelper.buildRequirements(UTILITY_PREFIX, utilityUpgrades));
+            if (!utilityUpgrades.isEmpty()) {
+                consumables.addAll(UpgradeSyncHelper.buildRequirements(UTILITY_PREFIX, utilityUpgrades));
+                totalUpgrades += utilityUpgrades.values().stream().mapToInt(Integer::intValue).sum();
+            }
         }
-        int totalUpgrades = storageUpgrades.values().stream().mapToInt(Integer::intValue).sum()
-            + utilityUpgrades.values().stream().mapToInt(Integer::intValue).sum();
         if (totalUpgrades > 0) {
             summary.put("upgrades", String.valueOf(totalUpgrades));
         }
@@ -144,16 +151,21 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Functional Storage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a Functional Storage drawer");
         }
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
         IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
+        boolean comparedAny = false;
 
         if (payload.contains(KEY_LOCKED)) {
+            comparedAny = true;
             boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isLocked").orElse(false), false);
             boolean want = payload.getBoolean(KEY_LOCKED);
             if (cur != want) {
@@ -163,6 +175,7 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
         if (payload.contains(KEY_OPTIONS, Tag.TAG_COMPOUND)) {
             Object drawerOptions = ReflectiveBridge.invoke(be, "getDrawerOptions").orElse(null);
             if (drawerOptions != null) {
+                comparedAny = true;
                 Object curObj = ReflectiveBridge.invoke(
                     drawerOptions, "serializeNBT", new Class<?>[]{net.minecraft.core.HolderLookup.Provider.class}, ctx.level().registryAccess()
                 ).orElse(null);
@@ -172,6 +185,7 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
             }
         }
         if (payload.contains(KEY_STORAGE_UPGRADES, Tag.TAG_COMPOUND) && getStorageUpgrades(be) != null) {
+            comparedAny = true;
             UpgradeSyncHelper.appendDiffAndMissing(
                 STORAGE_PREFIX, "storage_upgrade",
                 UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_STORAGE_UPGRADES)),
@@ -180,6 +194,7 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
             );
         }
         if (payload.contains(KEY_UTILITY_UPGRADES, Tag.TAG_COMPOUND) && getUtilityUpgrades(be) != null) {
+            comparedAny = true;
             UpgradeSyncHelper.appendDiffAndMissing(
                 UTILITY_PREFIX, "utility_upgrade",
                 UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UTILITY_UPGRADES)),
@@ -188,6 +203,9 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
             );
         }
 
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.incompatible("Functional Storage target has no matching config fields");
+        }
         if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("Functional Storage drawer matches");
         }
@@ -204,16 +222,21 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Functional Storage target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a Functional Storage drawer");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         if (payload.contains(KEY_LOCKED)) {
+            comparedAny = true;
             boolean cur = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isLocked").orElse(false), false);
             boolean want = payload.getBoolean(KEY_LOCKED);
             if (cur != want) {
@@ -224,6 +247,7 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
         if (payload.contains(KEY_OPTIONS, Tag.TAG_COMPOUND)) {
             Object drawerOptions = ReflectiveBridge.invoke(be, "getDrawerOptions").orElse(null);
             if (drawerOptions != null) {
+                comparedAny = true;
                 CompoundTag wantOpt = payload.getCompound(KEY_OPTIONS);
                 ReflectiveBridge.invoke(
                     drawerOptions, "deserializeNBT",
@@ -233,9 +257,10 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
                 modified = true;
             }
         }
-        if (options.applyConsumables() && !options.dryRun()) {
-            Object storageInv = getStorageUpgrades(be);
-            if (storageInv != null && payload.contains(KEY_STORAGE_UPGRADES, Tag.TAG_COMPOUND)) {
+        Object storageInv = getStorageUpgrades(be);
+        if (storageInv != null && payload.contains(KEY_STORAGE_UPGRADES, Tag.TAG_COMPOUND)) {
+            comparedAny = true;
+            if (options.applyConsumables() && !options.dryRun()) {
                 if (UpgradeSyncHelper.syncUpgrades(
                     STORAGE_PREFIX,
                     UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_STORAGE_UPGRADES)),
@@ -248,8 +273,11 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
                     modified = true;
                 }
             }
-            Object utilityInv = getUtilityUpgrades(be);
-            if (utilityInv != null && payload.contains(KEY_UTILITY_UPGRADES, Tag.TAG_COMPOUND)) {
+        }
+        Object utilityInv = getUtilityUpgrades(be);
+        if (utilityInv != null && payload.contains(KEY_UTILITY_UPGRADES, Tag.TAG_COMPOUND)) {
+            comparedAny = true;
+            if (options.applyConsumables() && !options.dryRun()) {
                 if (UpgradeSyncHelper.syncUpgrades(
                     UTILITY_PREFIX,
                     UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UTILITY_UPGRADES)),
@@ -264,6 +292,9 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) {
+            return ApplyResult.incompatible("Functional Storage target has no matching config fields");
+        }
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("Functional Storage drawer unchanged");
         }

@@ -88,16 +88,21 @@ public final class PowahConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible Powah target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not a Powah block");
+        if (be == null) return ConfigDiff.incompatible("Not a Powah block");
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains("redstone")) {
             Object cur = ReflectiveBridge.invoke(be, "getRedstoneMode").orElse(null);
             String want = payload.getString("redstone");
-            if (cur instanceof Enum<?> e && !e.name().equalsIgnoreCase(want)) {
-                changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), want));
+            if (cur instanceof Enum<?> e) {
+                comparedAny = true;
+                if (!e.name().equalsIgnoreCase(want)) {
+                    changes.add(new ConfigDiff.DiffEntry("redstone", e.name(), want));
+                }
             }
         }
 
@@ -112,26 +117,33 @@ public final class PowahConfigAdapter implements IConfigAdapter {
                 Direction target = options.relativeFacing() ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
                 Object cur = ReflectiveBridge.invokeAny(sideConfig, "getType", target).orElse(null);
                 String want = sides.getString(key);
-                if (cur instanceof Enum<?> e && !e.name().equalsIgnoreCase(want)) {
-                    changes.add(new ConfigDiff.DiffEntry("side." + target.getSerializedName(), e.name(), want));
+                if (cur instanceof Enum<?> e) {
+                    comparedAny = true;
+                    if (!e.name().equalsIgnoreCase(want)) {
+                        changes.add(new ConfigDiff.DiffEntry("side." + target.getSerializedName(), e.name(), want));
+                    }
                 }
             }
         }
+        if (!comparedAny) return ConfigDiff.incompatible("Powah target has no matching config fields");
         if (changes.isEmpty()) return ConfigDiff.noChange("Powah configuration already matches");
         return ConfigDiff.compatible(changes, "Powah configuration ready (" + changes.size() + " changes)");
     }
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible Powah target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not a Powah block");
+        if (be == null) return ApplyResult.incompatible("Not a Powah block");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
 
         if (payload.contains("redstone")) {
             Object cur = ReflectiveBridge.invoke(be, "getRedstoneMode").orElse(null);
             if (cur instanceof Enum<?> e) {
+                comparedAny = true;
                 Object want = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), payload.getString("redstone")).orElse(null);
                 if (want != null && want != cur) {
                     ReflectiveBridge.invokeAny(be, "setRedstoneMode", want);
@@ -151,6 +163,7 @@ public final class PowahConfigAdapter implements IConfigAdapter {
                 Direction target = options.relativeFacing() ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
                 Object cur = ReflectiveBridge.invokeAny(sideConfig, "getType", target).orElse(null);
                 if (cur instanceof Enum<?> e) {
+                    comparedAny = true;
                     Object want = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), sides.getString(key)).orElse(null);
                     if (want != null && want != cur) {
                         ReflectiveBridge.invokeAny(sideConfig, "setType", target, want);
@@ -160,6 +173,7 @@ public final class PowahConfigAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny && !modified) return ApplyResult.incompatible("Powah target has no matching config fields");
         if (!modified) return ApplyResult.noChange("Powah configuration unchanged");
         ReflectiveBridge.invoke(be, "sync");
         markDirtyAndSync(ctx);

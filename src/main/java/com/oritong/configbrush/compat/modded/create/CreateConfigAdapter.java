@@ -126,16 +126,21 @@ public final class CreateConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ConfigDiff.incompatible("Incompatible Create configuration target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (!supports(ctx) || be == null) {
+        if (be == null) {
             return ConfigDiff.incompatible("Not a configurable Create SmartBlockEntity");
         }
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains(KEY_FILTER, Tag.TAG_COMPOUND)) {
             Object filter = getBehaviour(be, CLS_FILTER_TYPE);
             if (filter != null) {
+                comparedAny = true;
                 ItemStack cur = ReflectiveBridge.invoke(filter, "getFilter").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
                 ItemStack want = readGhost(payload.getCompound(KEY_FILTER), ctx);
                 if (!ItemStack.isSameItemSameComponents(cur, want)) {
@@ -151,6 +156,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         if (payload.contains(KEY_SCROLL)) {
             Object scroll = getBehaviour(be, CLS_SCROLL_TYPE);
             if (scroll != null) {
+                comparedAny = true;
                 int cur = ReflectiveBridge.asInt(ReflectiveBridge.invoke(scroll, "getValue").orElse(0), 0);
                 int want = payload.getInt(KEY_SCROLL);
                 if (cur != want) {
@@ -162,6 +168,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         if ((payload.contains(KEY_LINK_FIRST) || payload.contains(KEY_LINK_SECOND))) {
             Object link = getBehaviour(be, CLS_LINK_TYPE);
             if (link != null) {
+                comparedAny = true;
                 ItemStack curFirst = readFreqStack(ReflectiveBridge.getField(link, "frequencyFirst").orElse(null));
                 ItemStack curSecond = readFreqStack(ReflectiveBridge.getField(link, "frequencyLast").orElse(null));
                 ItemStack wantFirst = readGhost(payload.getCompound(KEY_LINK_FIRST), ctx);
@@ -173,6 +180,9 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny) {
+            return ConfigDiff.incompatible("Create block lacks matching behaviour");
+        }
         if (changes.isEmpty()) {
             return ConfigDiff.noChange("Create configuration already matches");
         }
@@ -181,17 +191,22 @@ public final class CreateConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) {
+            return ApplyResult.incompatible("Incompatible Create configuration target");
+        }
         BlockEntity be = ctx.blockEntity();
-        if (!supports(ctx) || be == null) {
+        if (be == null) {
             return ApplyResult.incompatible("Not a configurable Create SmartBlockEntity");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
 
         if (payload.contains(KEY_FILTER, Tag.TAG_COMPOUND)) {
             Object filter = getBehaviour(be, CLS_FILTER_TYPE);
             if (filter != null) {
+                comparedAny = true;
                 ItemStack cur = ReflectiveBridge.invoke(filter, "getFilter").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
                 ItemStack want = readGhost(payload.getCompound(KEY_FILTER), ctx);
                 if (!ItemStack.isSameItemSameComponents(cur, want)) {
@@ -204,6 +219,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         if (payload.contains(KEY_SCROLL)) {
             Object scroll = getBehaviour(be, CLS_SCROLL_TYPE);
             if (scroll != null) {
+                comparedAny = true;
                 int cur = ReflectiveBridge.asInt(ReflectiveBridge.invoke(scroll, "getValue").orElse(0), 0);
                 int want = payload.getInt(KEY_SCROLL);
                 if (cur != want) {
@@ -216,6 +232,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         if (payload.contains(KEY_LINK_FIRST) || payload.contains(KEY_LINK_SECOND)) {
             Object link = getBehaviour(be, CLS_LINK_TYPE);
             if (link != null) {
+                comparedAny = true;
                 ItemStack wantFirst = readGhost(payload.getCompound(KEY_LINK_FIRST), ctx);
                 ItemStack wantSecond = readGhost(payload.getCompound(KEY_LINK_SECOND), ctx);
                 ReflectiveBridge.invokeAny(link, "setFrequency", true, wantFirst);
@@ -224,6 +241,9 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             }
         }
 
+        if (!comparedAny) {
+            return ApplyResult.incompatible("Create block lacks matching behaviour");
+        }
         if (!modified) {
             return ApplyResult.noChange("Create configuration unchanged");
         }

@@ -55,6 +55,24 @@ public final class OritechConfigAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean isCompatibleTarget(BrushContext targetCtx, BrushConfigData data) {
+        if (!IConfigAdapter.super.isCompatibleTarget(targetCtx, data)) {
+            return false;
+        }
+        BlockEntity be = targetCtx.blockEntity();
+        if (be == null) {
+            return false;
+        }
+        String kind = data.virtualPayload().getString("kind");
+        return switch (kind) {
+            case "machine" -> ReflectiveBridge.isInstance(be, CLS_MACHINE);
+            case "filter" -> ReflectiveBridge.isInstance(be, CLS_ITEM_FILTER);
+            case "redstone_addon" -> ReflectiveBridge.isInstance(be, CLS_REDSTONE_ADDON);
+            default -> false;
+        };
+    }
+
+    @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
         BlockEntity be = ctx.blockEntity();
         if (be == null || !supports(ctx)) return Optional.empty();
@@ -97,7 +115,7 @@ public final class OritechConfigAdapter implements IConfigAdapter {
             summary.put("slot", String.valueOf(slot));
         }
 
-        return Optional.of(new BrushConfigData(
+        BrushConfigData candidate = new BrushConfigData(
             BrushConfigData.CURRENT_SCHEMA_VERSION,
             ID,
             ctx.blockId(),
@@ -105,57 +123,83 @@ public final class OritechConfigAdapter implements IConfigAdapter {
             payload,
             List.of(),
             summary
-        ));
+        );
+        if (!candidate.hasEffectiveConfig()) {
+            return Optional.empty();
+        }
+        return Optional.of(candidate);
     }
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible Oritech target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not a configurable Oritech block");
+        if (be == null) return ConfigDiff.incompatible("Not a configurable Oritech block");
         CompoundTag payload = data.virtualPayload();
         String kind = payload.getString("kind");
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        boolean comparedAny = false;
 
         if ("machine".equals(kind) && ReflectiveBridge.isInstance(be, CLS_MACHINE)) {
             Object curMode = ReflectiveBridge.getField(be, "inventoryInputMode").orElse(null);
-            if (payload.contains("input_mode") && curMode instanceof Enum<?> e && !e.name().equals(payload.getString("input_mode"))) {
-                changes.add(new ConfigDiff.DiffEntry("input_mode", e.name(), payload.getString("input_mode")));
+            if (payload.contains("input_mode") && curMode instanceof Enum<?> e) {
+                comparedAny = true;
+                if (!e.name().equals(payload.getString("input_mode"))) {
+                    changes.add(new ConfigDiff.DiffEntry("input_mode", e.name(), payload.getString("input_mode")));
+                }
             }
             Object curColor = ReflectiveBridge.getField(be, "currentColor").orElse(null);
-            if (payload.contains("color") && curColor instanceof Enum<?> e && !e.name().equals(payload.getString("color"))) {
-                changes.add(new ConfigDiff.DiffEntry("color", e.name(), payload.getString("color")));
+            if (payload.contains("color") && curColor instanceof Enum<?> e) {
+                comparedAny = true;
+                if (!e.name().equals(payload.getString("color"))) {
+                    changes.add(new ConfigDiff.DiffEntry("color", e.name(), payload.getString("color")));
+                }
             }
         } else if ("filter".equals(kind) && ReflectiveBridge.isInstance(be, CLS_ITEM_FILTER)) {
-            changes.add(new ConfigDiff.DiffEntry("item_filter", "current", "blueprint"));
+            if (payload.contains("whitelist") || payload.contains("useNbt")
+                || payload.contains("useComponents") || payload.contains("filterItems")) {
+                comparedAny = true;
+                changes.add(new ConfigDiff.DiffEntry("item_filter", "current", "blueprint"));
+            }
         } else if ("redstone_addon".equals(kind) && ReflectiveBridge.isInstance(be, CLS_REDSTONE_ADDON)) {
             Object curMode = ReflectiveBridge.getField(be, "activeMode").orElse(null);
-            if (payload.contains("active_mode") && curMode instanceof Enum<?> e && !e.name().equals(payload.getString("active_mode"))) {
-                changes.add(new ConfigDiff.DiffEntry("active_mode", e.name(), payload.getString("active_mode")));
+            if (payload.contains("active_mode") && curMode instanceof Enum<?> e) {
+                comparedAny = true;
+                if (!e.name().equals(payload.getString("active_mode"))) {
+                    changes.add(new ConfigDiff.DiffEntry("active_mode", e.name(), payload.getString("active_mode")));
+                }
             }
-            int curSlot = ReflectiveBridge.asInt(ReflectiveBridge.getField(be, "monitoredSlot").orElse(0), 0);
-            if (payload.contains("monitored_slot") && curSlot != payload.getInt("monitored_slot")) {
-                changes.add(new ConfigDiff.DiffEntry("monitored_slot", String.valueOf(curSlot), String.valueOf(payload.getInt("monitored_slot"))));
+            if (payload.contains("monitored_slot")) {
+                comparedAny = true;
+                int curSlot = ReflectiveBridge.asInt(ReflectiveBridge.getField(be, "monitoredSlot").orElse(0), 0);
+                if (curSlot != payload.getInt("monitored_slot")) {
+                    changes.add(new ConfigDiff.DiffEntry("monitored_slot", String.valueOf(curSlot), String.valueOf(payload.getInt("monitored_slot"))));
+                }
             }
         } else {
             return ConfigDiff.incompatible("Oritech target type mismatch");
         }
 
+        if (!comparedAny) return ConfigDiff.incompatible("Oritech target has no matching config fields");
         if (changes.isEmpty()) return ConfigDiff.noChange("Oritech configuration already matches");
         return ConfigDiff.compatible(changes, "Oritech configuration ready (" + changes.size() + " changes)");
     }
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible Oritech target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not a configurable Oritech block");
+        if (be == null) return ApplyResult.incompatible("Not a configurable Oritech block");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         String kind = payload.getString("kind");
         boolean modified = false;
+        boolean comparedAny = false;
 
         if ("machine".equals(kind) && ReflectiveBridge.isInstance(be, CLS_MACHINE)) {
             Object curMode = ReflectiveBridge.getField(be, "inventoryInputMode").orElse(null);
             if (payload.contains("input_mode") && curMode instanceof Enum<?> e) {
+                comparedAny = true;
                 Object want = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), payload.getString("input_mode")).orElse(null);
                 if (want != null && want != curMode && ReflectiveBridge.setField(be, "inventoryInputMode", want)) {
                     modified = true;
@@ -163,6 +207,7 @@ public final class OritechConfigAdapter implements IConfigAdapter {
             }
             Object curColor = ReflectiveBridge.getField(be, "currentColor").orElse(null);
             if (payload.contains("color") && curColor instanceof Enum<?> e) {
+                comparedAny = true;
                 Object want = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), payload.getString("color")).orElse(null);
                 if (want != null && want != curColor && ReflectiveBridge.setField(be, "currentColor", want)) {
                     modified = true;
@@ -175,18 +220,21 @@ public final class OritechConfigAdapter implements IConfigAdapter {
             if (payload.contains("useComponents")) patch.putBoolean("useComponents", payload.getBoolean("useComponents"));
             if (payload.contains("filterItems")) patch.put("filterItems", payload.get("filterItems").copy());
             if (!patch.isEmpty()) {
+                comparedAny = true;
                 ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
                 modified = true;
             }
         } else if ("redstone_addon".equals(kind) && ReflectiveBridge.isInstance(be, CLS_REDSTONE_ADDON)) {
             Object curMode = ReflectiveBridge.getField(be, "activeMode").orElse(null);
             if (payload.contains("active_mode") && curMode instanceof Enum<?> e) {
+                comparedAny = true;
                 Object want = ReflectiveBridge.findEnumConstant(e.getDeclaringClass(), payload.getString("active_mode")).orElse(null);
                 if (want != null && want != curMode && ReflectiveBridge.setField(be, "activeMode", want)) {
                     modified = true;
                 }
             }
             if (payload.contains("monitored_slot")) {
+                comparedAny = true;
                 int wantSlot = payload.getInt("monitored_slot");
                 int curSlot = ReflectiveBridge.asInt(ReflectiveBridge.getField(be, "monitoredSlot").orElse(0), 0);
                 if (curSlot != wantSlot && ReflectiveBridge.setField(be, "monitoredSlot", wantSlot)) {
@@ -197,6 +245,7 @@ public final class OritechConfigAdapter implements IConfigAdapter {
             return ApplyResult.incompatible("Oritech target type mismatch");
         }
 
+        if (!comparedAny && !modified) return ApplyResult.incompatible("Oritech target has no matching config fields");
         if (!modified) return ApplyResult.noChange("Oritech configuration unchanged");
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Oritech configuration");

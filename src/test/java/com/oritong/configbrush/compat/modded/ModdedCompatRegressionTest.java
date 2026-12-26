@@ -34,6 +34,7 @@ import com.oritong.configbrush.compat.modded.secondtier.OritechConfigAdapter;
 import com.oritong.configbrush.compat.modded.secondtier.PipezConfigAdapter;
 import com.oritong.configbrush.compat.modded.secondtier.PneumaticCraftConfigAdapter;
 import com.oritong.configbrush.compat.modded.secondtier.PowahConfigAdapter;
+import com.oritong.configbrush.compat.modded.sfm.SfmConfigAdapter;
 import com.oritong.configbrush.compat.modded.sophisticatedstorage.SophisticatedStorageAdapter;
 import com.oritong.configbrush.compat.modded.util.ColorFrequencyHelper;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
@@ -41,8 +42,11 @@ import com.oritong.configbrush.compat.modded.util.UpgradeSyncHelper;
 import com.oritong.configbrush.core.transaction.ConsumableTransaction;
 import com.oritong.configbrush.core.transaction.InventoryBackend;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.DyeColor;
@@ -100,6 +104,7 @@ class ModdedCompatRegressionTest {
             new RefinedStorage2Adapter(),
             // ATM10 dedicated adapters (1000)
             new IndustrialForegoingAdapter(),
+            new SfmConfigAdapter(),
             new HostileNeuralNetworksAdapter(),
             new ProductiveBeesAdapter(),
             new FunctionalStorageAdapter(),
@@ -135,18 +140,25 @@ class ModdedCompatRegressionTest {
         }
 
         List<IConfigAdapter> adapters = assertDoesNotThrow(ModdedCompatRegressionTest::instantiateAllAdapters);
-        assertEquals(29, adapters.size());
+        assertEquals(30, adapters.size());
 
         ConfigAdapterRegistry registry = ConfigAdapterRegistry.get();
         for (IConfigAdapter adapter : adapters) {
             registry.register(adapter);
         }
-        assertEquals(29, registry.all().size());
+        assertEquals(30, registry.all().size());
 
         // Missing optional mod classes must resolve cleanly to empty without throwing.
         assertFalse(ReflectiveBridge.isInstance(null, "appeng.blockentity.AEBaseBlockEntity"));
         assertFalse(ReflectiveBridge.isInstance(new Object(), "mekanism.api.IConfigCardAccess"));
+        assertFalse(ReflectiveBridge.isInstance(new Object(), "com.buuz135.industrial.api.IMachineSettings"));
         assertFalse(ReflectiveBridge.isInstance(new Object(), "com.buuz135.industrial.block.tile.IndustrialMachineTile"));
+        assertFalse(ReflectiveBridge.isInstance(new Object(), "com.hrznstudio.titanium.block.tile.ActiveTile"));
+        assertFalse(ReflectiveBridge.isInstance(new Object(), "com.hrznstudio.titanium.component.sideness.IFacingComponentHarness"));
+        assertFalse(ReflectiveBridge.isInstance(new Object(), "ca.teamdman.sfm.common.blockentity.ManagerBlockEntity"));
+        assertFalse(ReflectiveBridge.isInstance(new Object(), "ca.teamdman.sfm.common.item.DiskItem"));
+        assertFalse(ReflectiveBridge.isInstance(new Object(), "ca.teamdman.sfm.common.label.LabelPositionHolder"));
+        assertFalse(ReflectiveBridge.isInstance(new Object(), "ca.teamdman.sfm.common.blockentity.IFacadeBlockEntity"));
         assertFalse(ReflectiveBridge.isInstance(new Object(), "dev.shadowsoffire.hostilenetworks.tile.LootFabTileEntity"));
         assertFalse(ReflectiveBridge.isInstance(new Object(), "cy.jdkdigital.productivebees.common.block.entity.AdvancedBeehiveBlockEntity"));
         assertFalse(ReflectiveBridge.isInstance(new Object(), "com.buuz135.functionalstorage.block.tile.ControllableDrawerTile"));
@@ -173,6 +185,7 @@ class ModdedCompatRegressionTest {
         assertEquals(IConfigAdapter.PRIORITY_NATIVE_MOD, new MekanismConfigAdapter().priority());
         assertEquals(IConfigAdapter.PRIORITY_NATIVE_MOD, new ModernIndustrializationAdapter().priority());
         assertEquals(IConfigAdapter.PRIORITY_NATIVE_MOD, new IndustrialForegoingAdapter().priority());
+        assertEquals(IConfigAdapter.PRIORITY_NATIVE_MOD, new SfmConfigAdapter().priority());
         assertEquals(IConfigAdapter.PRIORITY_NATIVE_MOD, new HostileNeuralNetworksAdapter().priority());
         assertEquals(IConfigAdapter.PRIORITY_NATIVE_MOD, new ProductiveBeesAdapter().priority());
         assertEquals(IConfigAdapter.PRIORITY_NATIVE_MOD, new FunctionalStorageAdapter().priority());
@@ -422,5 +435,271 @@ class ModdedCompatRegressionTest {
         String mekSrc = Files.readString(moddedRoot.resolve("mekanism/MekanismConfigAdapter.java"));
         assertTrue(mekSrc.contains("\"configurationDataSet\""),
             "MekanismConfigAdapter must invoke configurationDataSet()");
+
+        // Verify Industrial Foregoing bridges real IMachineSettings with player = null
+        String ifSrc = Files.readString(moddedRoot.resolve("industrialforegoing/IndustrialForegoingAdapter.java"));
+        assertTrue(ifSrc.contains("com.buuz135.industrial.api.IMachineSettings"));
+        assertTrue(ifSrc.contains("\"loadSettings\""));
+        assertTrue(ifSrc.contains("\"saveSettings\""));
+        assertTrue(ifSrc.contains("MACHINE_ADDONS"));
+
+        // Verify Titanium uses real FacingUtil.Sideness and Multi*Component APIs
+        String tiSrc = Files.readString(moddedRoot.resolve("commonlib/TitaniumBaseAdapter.java"));
+        assertTrue(tiSrc.contains("com.hrznstudio.titanium.util.FacingUtil$Sideness"));
+        assertTrue(tiSrc.contains("getMultiInventoryComponent"));
+        assertTrue(tiSrc.contains("getMultiTankComponent"));
+        assertFalse(tiSrc.contains("SidedHandlerComponent"));
+    }
+
+    @Test
+    void sfmDiskAcquisitionRefusesFabricationInSurvivalAndAllowsCreative() {
+        InventoryBackend.SimpleInventoryBackend emptyInv = new InventoryBackend.SimpleInventoryBackend(2);
+        ConsumableTransaction survivalTx = new ConsumableTransaction(emptyInv, false, false);
+        List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+
+        ItemStack refused = SfmConfigAdapter.acquireDiskForEmptyManager(survivalTx, missing);
+        assertTrue(refused.isEmpty(), "Empty survival inventory must not fabricate sfm:disk");
+        assertEquals(1, missing.size());
+        assertEquals(SfmConfigAdapter.DISK_ITEM_ID, missing.get(0).requirement().itemOrTagId());
+        assertFalse(missing.get(0).requirement().allowPartial(), "sfm:disk requirement must have allowPartial = false");
+        assertEquals(1, missing.get(0).needed());
+        assertEquals(0, missing.get(0).available());
+        assertTrue(survivalTx.recordedDeltas().isEmpty());
+
+        // Survival with an available proxy item matching sfm:disk requirement contract
+        ResourceLocation proxyId = BuiltInRegistries.ITEM.getKey(Items.PAPER);
+        InventoryBackend.SimpleInventoryBackend invWithOne = new InventoryBackend.SimpleInventoryBackend(2);
+        invWithOne.setSlot(0, new ItemStack(Items.PAPER, 2));
+        ConsumableRequirement proxyReq = new ConsumableRequirement(
+            SfmConfigAdapter.SLOT_DISK, proxyId, false, 1, null, false
+        );
+        ConsumableTransaction takeTx = new ConsumableTransaction(invWithOne, false, false);
+        ItemStack taken = takeTx.consume(proxyReq, 1);
+        assertEquals(1, taken.getCount());
+        assertEquals(1, invWithOne.getSlot(0).getCount());
+        takeTx.recordDelta(ConsumedDelta.inserted(SfmConfigAdapter.SLOT_DISK, taken));
+        takeTx.commit();
+        assertEquals(1, takeTx.recordedDeltas().size());
+
+        // Creative mode returns creative flag without touching survival inventory
+        IConsumableProvider creative = IConsumableProvider.readOnlyPreview(null, true);
+        assertTrue(creative.isCreative());
+        assertEquals(Integer.MAX_VALUE, creative.countAvailable(SfmConfigAdapter.createDiskRequirement()));
+    }
+
+    @Test
+    void sfmRelativeLabelTranslationSupportsPureTranslationAndRotations() {
+        // Pure translation (relativeFacing = false)
+        assertEquals(
+            new BlockPos(2, -1, -3),
+            SfmConfigAdapter.transformOffset(2, -1, -3, Direction.NORTH, Direction.EAST, false)
+        );
+        // 0 deg (NORTH -> NORTH)
+        assertEquals(
+            new BlockPos(2, 1, -3),
+            SfmConfigAdapter.transformOffset(2, 1, -3, Direction.NORTH, Direction.NORTH, true)
+        );
+        // 90 deg CW (NORTH -> EAST): (dx, dz) -> (-dz, dx)
+        assertEquals(
+            new BlockPos(3, 1, 2),
+            SfmConfigAdapter.transformOffset(2, 1, -3, Direction.NORTH, Direction.EAST, true)
+        );
+        // 180 deg (NORTH -> SOUTH): (dx, dz) -> (-dx, -dz)
+        assertEquals(
+            new BlockPos(-2, 1, 3),
+            SfmConfigAdapter.transformOffset(2, 1, -3, Direction.NORTH, Direction.SOUTH, true)
+        );
+        // 270 deg CW (NORTH -> WEST): (dx, dz) -> (dz, -dx)
+        assertEquals(
+            new BlockPos(-3, 1, -2),
+            SfmConfigAdapter.transformOffset(2, 1, -3, Direction.NORTH, Direction.WEST, true)
+        );
+
+        // Full tag translation anchored at target manager pos (100, 64, 200)
+        CompoundTag relLabels = new CompoundTag();
+        ListTag relList = new ListTag();
+        CompoundTag off = new CompoundTag();
+        off.putInt("dx", 0);
+        off.putInt("dy", 2);
+        off.putInt("dz", -4);
+        relList.add(off);
+        relLabels.put("input", relList);
+
+        CompoundTag absRotated = SfmConfigAdapter.translateLabelsTag(
+            relLabels, new BlockPos(100, 64, 200), Direction.NORTH, Direction.EAST, true
+        );
+        CompoundTag p = absRotated.getList("input", 10).getCompound(0);
+        assertEquals(104, p.getInt("x"));
+        assertEquals(66, p.getInt("y"));
+        assertEquals(200, p.getInt("z"));
+    }
+
+    @Test
+    void titaniumSidenessRemappingMatchesRelativeAndWorldAbsoluteModes() {
+        // Relative mode preserves Titanium's machine-relative Sideness unchanged
+        assertEquals("FRONT", TitaniumBaseAdapter.remapSidenessName("FRONT", Direction.NORTH, Direction.EAST, true));
+        assertEquals("LEFT", TitaniumBaseAdapter.remapSidenessName("LEFT", Direction.NORTH, Direction.SOUTH, true));
+        assertEquals("TOP", TitaniumBaseAdapter.remapSidenessName("TOP", Direction.NORTH, Direction.WEST, true));
+
+        // Absolute mode preserves world direction (exact inverse of FacingUtil.getFacingRelative)
+        // NORTH machine: FRONT = NORTH, LEFT = EAST, RIGHT = WEST
+        assertEquals(Direction.NORTH, TitaniumBaseAdapter.sidenessToWorld("FRONT", Direction.NORTH));
+        assertEquals(Direction.EAST, TitaniumBaseAdapter.sidenessToWorld("LEFT", Direction.NORTH));
+        assertEquals(Direction.WEST, TitaniumBaseAdapter.sidenessToWorld("RIGHT", Direction.NORTH));
+
+        // On an EAST machine, world NORTH is its RIGHT side (EAST.getCounterClockWise() == NORTH)
+        assertEquals("RIGHT", TitaniumBaseAdapter.remapSidenessName("FRONT", Direction.NORTH, Direction.EAST, false));
+        // On a SOUTH machine, world NORTH is its BACK side
+        assertEquals("BACK", TitaniumBaseAdapter.remapSidenessName("FRONT", Direction.NORTH, Direction.SOUTH, false));
+        // Vertical sides always stay TOP/BOTTOM
+        assertEquals("TOP", TitaniumBaseAdapter.remapSidenessName("TOP", Direction.NORTH, Direction.EAST, false));
+        assertEquals("BOTTOM", TitaniumBaseAdapter.remapSidenessName("BOTTOM", Direction.NORTH, Direction.WEST, false));
+    }
+
+    @Test
+    void industrialForegoingSanitizerStripsAddonsAndSideMaps() {
+        CompoundTag raw = new CompoundTag();
+        raw.put("MACHINE_ADDONS", new CompoundTag());
+        raw.put("SIDENESS_INVENTORY", new CompoundTag());
+        raw.put("SIDENESS_TANK", new CompoundTag());
+        raw.put("REDSTONE_MODE", new CompoundTag());
+        raw.putBoolean("WA_showingArea", true);
+        raw.putBoolean("WA_spawnParticles", false);
+        raw.putBoolean("MC_drops", true);
+
+        CompoundTag clean = IndustrialForegoingAdapter.sanitizeSettingsTag(raw);
+        assertFalse(clean.contains("MACHINE_ADDONS"));
+        assertFalse(clean.contains("SIDENESS_INVENTORY"));
+        assertFalse(clean.contains("SIDENESS_TANK"));
+        assertTrue(clean.contains("REDSTONE_MODE"));
+        assertTrue(clean.getBoolean("WA_showingArea"));
+        assertFalse(clean.getBoolean("WA_spawnParticles"));
+        assertTrue(clean.getBoolean("MC_drops"));
+    }
+
+    @Test
+    void industrialForegoingBrokenOrLootedMachineUndoNeverDupesAddons() {
+        ResourceLocation speedTier1 = BuiltInRegistries.ITEM.getKey(Items.SUGAR);
+        ResourceLocation effTier1 = BuiltInRegistries.ITEM.getKey(Items.GLOWSTONE_DUST);
+
+        Map<ResourceLocation, Integer> machine = new LinkedHashMap<>();
+        InventoryBackend.SimpleInventoryBackend playerInv = new InventoryBackend.SimpleInventoryBackend(4);
+        playerInv.setSlot(0, new ItemStack(Items.SUGAR, 1));
+        playerInv.setSlot(1, new ItemStack(Items.GLOWSTONE_DUST, 1));
+
+        ConsumableTransaction tx = new ConsumableTransaction(playerInv, false, false);
+        List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        Map<ResourceLocation, Integer> desired = new LinkedHashMap<>();
+        desired.put(speedTier1, 1);
+        desired.put(effTier1, 1);
+
+        assertTrue(UpgradeSyncHelper.syncUpgrades(
+            "if_addon",
+            desired,
+            machine,
+            tx,
+            (id, stack) -> {
+                machine.merge(id, stack.getCount(), Integer::sum);
+                return stack.getCount();
+            },
+            (id, max) -> {
+                int have = machine.getOrDefault(id, 0);
+                int take = Math.min(have, max);
+                if (take <= 0) return ItemStack.EMPTY;
+                if (take == have) machine.remove(id);
+                else machine.put(id, have - take);
+                return ReflectiveBridge.stackFromId(id, take);
+            },
+            missing
+        ));
+        tx.commit();
+        assertTrue(missing.isEmpty());
+
+        // Simulate broken machine (all addons gone) -> undo extracts ZERO items (no dupe!)
+        Map<ResourceLocation, Integer> broken = new LinkedHashMap<>();
+        List<ItemStack> fromBroken = UpgradeSyncHelper.extractForUndo(
+            "if_addon",
+            tx.recordedDeltas(),
+            (id, max) -> ItemStack.EMPTY
+        );
+        assertTrue(fromBroken.isEmpty(), "Broken machine undo must refund zero addons");
+        assertTrue(broken.isEmpty());
+
+        // Simulate partial manual removal (only effTier1 remains) -> undo extracts only effTier1
+        machine.remove(speedTier1);
+        List<ItemStack> partial = UpgradeSyncHelper.extractForUndo(
+            "if_addon",
+            tx.recordedDeltas(),
+            (id, max) -> {
+                int have = machine.getOrDefault(id, 0);
+                int take = Math.min(have, max);
+                if (take <= 0) return ItemStack.EMPTY;
+                if (take == have) machine.remove(id);
+                else machine.put(id, have - take);
+                return ReflectiveBridge.stackFromId(id, take);
+            }
+        );
+        assertEquals(1, partial.size());
+        assertEquals(effTier1, BuiltInRegistries.ITEM.getKey(partial.get(0).getItem()));
+        assertEquals(1, partial.get(0).getCount());
+        assertTrue(machine.isEmpty());
+    }
+
+    @Test
+    void emptyUpgradeBlueprintRemovesTargetUpgradesInsteadOfNoChange() {
+        ResourceLocation addonId = BuiltInRegistries.ITEM.getKey(Items.EMERALD);
+        // Source had addon removed before capture -> empty CompoundTag saved under KEY_ADDONS
+        CompoundTag savedEmpty = UpgradeSyncHelper.saveCounts(Map.of());
+        Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(savedEmpty);
+        assertTrue(desired.isEmpty());
+
+        // Target machine still has 1 addon installed
+        Map<ResourceLocation, Integer> targetMachine = new LinkedHashMap<>();
+        targetMachine.put(addonId, 1);
+
+        List<ConfigDiff.DiffEntry> diffEntries = new ArrayList<>();
+        List<ConfigDiff.MissingConsumable> previewMissing = new ArrayList<>();
+        UpgradeSyncHelper.appendDiffAndMissing(
+            "if_addon",
+            "addon",
+            desired,
+            targetMachine,
+            true,
+            IConsumableProvider.empty(),
+            diffEntries,
+            previewMissing
+        );
+        assertEquals(1, diffEntries.size(), "Removing an addon must produce a diff entry, not NO_CHANGE");
+        assertEquals("1", diffEntries.get(0).beforeValue());
+        assertEquals("0", diffEntries.get(0).afterValue());
+        assertTrue(previewMissing.isEmpty());
+
+        InventoryBackend.SimpleInventoryBackend playerInv = new InventoryBackend.SimpleInventoryBackend(4);
+        ConsumableTransaction tx = new ConsumableTransaction(playerInv, false, false);
+        List<ConfigDiff.MissingConsumable> applyMissing = new ArrayList<>();
+
+        boolean changed = UpgradeSyncHelper.syncUpgrades(
+            "if_addon",
+            desired,
+            targetMachine,
+            tx,
+            (id, stack) -> 0,
+            (id, max) -> {
+                int have = targetMachine.getOrDefault(id, 0);
+                int take = Math.min(have, max);
+                if (take <= 0) return ItemStack.EMPTY;
+                if (take == have) targetMachine.remove(id);
+                else targetMachine.put(id, have - take);
+                return ReflectiveBridge.stackFromId(id, take);
+            },
+            applyMissing
+        );
+        tx.commit();
+
+        assertTrue(changed, "Syncing empty desired addons onto a machine with addons must modify target");
+        assertTrue(applyMissing.isEmpty());
+        assertTrue(targetMachine.isEmpty(), "Target machine addon must be extracted");
+        assertEquals(1, playerInv.totalMatching(new ConsumableRequirement("a", addonId, false, 1, null, true)),
+            "Extracted addon must be returned to player");
     }
 }

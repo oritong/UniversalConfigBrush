@@ -53,14 +53,15 @@ public final class CrafterConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
-        if (!(ctx.blockEntity() instanceof CrafterBlockEntity crafter)) {
-            return ConfigDiff.incompatible("Target is not a Crafter");
-        }
-        if (!ID.equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data) || !(ctx.blockEntity() instanceof CrafterBlockEntity crafter)) {
             return ConfigDiff.incompatible("Incompatible config for Crafter");
         }
+        CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_SLOT_MASK) && !payload.contains(KEY_DISABLED_SLOTS)) {
+            return ConfigDiff.incompatible("Missing Crafter slot mask");
+        }
 
-        int targetMask = extractMask(data.virtualPayload());
+        int targetMask = extractMask(payload);
         int currentMask = readMask(crafter);
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         int blockedByItems = 0;
@@ -96,14 +97,15 @@ public final class CrafterConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
-        if (!(ctx.blockEntity() instanceof CrafterBlockEntity crafter)) {
-            return ApplyResult.incompatible("Target is not a Crafter");
-        }
-        if (!ID.equals(data.adapterId())) {
+        if (!isCompatibleTarget(ctx, data) || !(ctx.blockEntity() instanceof CrafterBlockEntity crafter)) {
             return ApplyResult.incompatible("Incompatible config for Crafter");
         }
+        CompoundTag payload = data.virtualPayload();
+        if (!payload.contains(KEY_SLOT_MASK) && !payload.contains(KEY_DISABLED_SLOTS)) {
+            return ApplyResult.incompatible("Missing Crafter slot mask");
+        }
 
-        int targetMask = extractMask(data.virtualPayload());
+        int targetMask = extractMask(payload);
         int currentMask = readMask(crafter);
         if (targetMask == currentMask) {
             return ApplyResult.noChange("Crafter slot mask unchanged");

@@ -70,12 +70,14 @@ public final class PneumaticCraftConfigAdapter implements IConfigAdapter {
             summary.put("settings", String.valueOf(settings.size()));
         }
 
-        Map<ResourceLocation, Integer> upgrades = readUpgrades(be);
         List<ConsumableRequirement> consumables = List.of();
-        if (!upgrades.isEmpty()) {
+        if (getUpgradeHandler(be) != null) {
+            Map<ResourceLocation, Integer> upgrades = readUpgrades(be);
             payload.put("upgrades", UpgradeSyncHelper.saveCounts(upgrades));
-            consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
-            summary.put("upgrades", String.valueOf(upgrades.values().stream().mapToInt(Integer::intValue).sum()));
+            if (!upgrades.isEmpty()) {
+                consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
+                summary.put("upgrades", String.valueOf(upgrades.values().stream().mapToInt(Integer::intValue).sum()));
+            }
         }
 
         if (payload.isEmpty()) return Optional.empty();
@@ -92,16 +94,28 @@ public final class PneumaticCraftConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible PneumaticCraft target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ConfigDiff.incompatible("Not a PneumaticCraft block");
+        if (be == null) return ConfigDiff.incompatible("Not a PneumaticCraft block");
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        boolean comparedAny = false;
 
         if (payload.contains("settings")) {
-            changes.add(new ConfigDiff.DiffEntry("pnc_config", "current", "blueprint"));
+            CompoundTag settings = payload.getCompound("settings");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+            for (String key : SAFE_KEYS) {
+                if (settings.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(settings.get(key))) {
+                        changes.add(new ConfigDiff.DiffEntry(key, "current", "blueprint"));
+                    }
+                }
+            }
         }
-        if (payload.contains("upgrades")) {
+        if (payload.contains("upgrades") && getUpgradeHandler(be) != null) {
+            comparedAny = true;
             UpgradeSyncHelper.appendDiffAndMissing(
                 UPGRADE_PREFIX, "upgrade",
                 UpgradeSyncHelper.loadCounts(payload.getCompound("upgrades")),
@@ -111,6 +125,7 @@ public final class PneumaticCraftConfigAdapter implements IConfigAdapter {
                 changes, missing
             );
         }
+        if (!comparedAny && changes.isEmpty() && missing.isEmpty()) return ConfigDiff.incompatible("PneumaticCraft target has no matching config fields");
         if (changes.isEmpty() && missing.isEmpty()) return ConfigDiff.noChange("PneumaticCraft configuration matches");
         if (!missing.isEmpty()) return ConfigDiff.partial(changes, missing, "Missing PneumaticCraft upgrades");
         return ConfigDiff.compatible(changes, "PneumaticCraft configuration ready");
@@ -123,41 +138,53 @@ public final class PneumaticCraftConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible PneumaticCraft target");
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) return ApplyResult.incompatible("Not a PneumaticCraft block");
+        if (be == null) return ApplyResult.incompatible("Not a PneumaticCraft block");
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         if (payload.contains("settings")) {
             CompoundTag patch = new CompoundTag();
             CompoundTag settings = payload.getCompound("settings");
+            CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : SAFE_KEYS) {
-                if (settings.contains(key)) patch.put(key, settings.get(key).copy());
+                if (settings.contains(key) && curFull.contains(key)) {
+                    comparedAny = true;
+                    if (!curFull.get(key).equals(settings.get(key))) {
+                        patch.put(key, settings.get(key).copy());
+                    }
+                }
             }
             if (!patch.isEmpty()) {
                 ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
                 modified = true;
             }
         }
-        if (options.applyConsumables() && !options.dryRun() && payload.contains("upgrades")) {
+        if (payload.contains("upgrades")) {
             IItemHandler handler = getUpgradeHandler(be);
             if (handler != null) {
-                if (UpgradeSyncHelper.syncUpgrades(
-                    UPGRADE_PREFIX,
-                    UpgradeSyncHelper.loadCounts(payload.getCompound("upgrades")),
-                    readUpgrades(be),
-                    consumables,
-                    (id, stack) -> insertHandler(handler, stack),
-                    (id, max) -> extractHandler(handler, id, max),
-                    missing
-                )) {
-                    modified = true;
+                comparedAny = true;
+                if (options.applyConsumables() && !options.dryRun()) {
+                    if (UpgradeSyncHelper.syncUpgrades(
+                        UPGRADE_PREFIX,
+                        UpgradeSyncHelper.loadCounts(payload.getCompound("upgrades")),
+                        readUpgrades(be),
+                        consumables,
+                        (id, stack) -> insertHandler(handler, stack),
+                        (id, max) -> extractHandler(handler, id, max),
+                        missing
+                    )) {
+                        modified = true;
+                    }
                 }
             }
         }
 
+        if (!comparedAny && !modified && missing.isEmpty()) return ApplyResult.incompatible("PneumaticCraft target has no matching config fields");
         if (!modified && missing.isEmpty()) return ApplyResult.noChange("PneumaticCraft configuration unchanged");
         markDirtyAndSync(ctx);
         if (!missing.isEmpty()) return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied PneumaticCraft config (missing upgrades)");
