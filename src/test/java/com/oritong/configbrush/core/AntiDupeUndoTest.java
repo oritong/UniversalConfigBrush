@@ -166,11 +166,22 @@ class AntiDupeUndoTest {
         PlayerUndoHistory history = new PlayerUndoHistory();
         BrushConfigData presetConfig = dummyConfig("speed_profile");
 
-        BrushStorageComponent storage = BrushStorageComponent.EMPTY
-            .withActiveConfig(Optional.of(presetConfig))
-            .saveActiveToPreset(2);
+        BrushStorageComponent storage = BrushStorageComponent.EMPTY;
+        assertEquals(0.0F, storage.itemModelState());
+
+        // Temporary captured config renders as black filled brush (1.0).
+        storage = storage.withActiveConfig(Optional.of(presetConfig));
+        assertEquals(1.0F, storage.itemModelState());
+
+        // Saving to preset slot 2 switches to preset 2 color (2.0 + 2 = 4.0).
+        storage = storage.saveActiveToPreset(2);
         assertTrue(storage.presetAt(2).isPresent());
         assertTrue(storage.hasActiveConfig());
+        assertEquals(4.0F, storage.itemModelState());
+
+        // Scrolling onto empty slot 3 shows empty brush (0.0), scrolling back to slot 2 restores yellow (4.0).
+        assertEquals(0.0F, storage.loadPresetToActive(3).itemModelState());
+        assertEquals(4.0F, storage.loadPresetToActive(3).loadPresetToActive(2).itemModelState());
 
         // Step 1: Delete preset slot 2 (record BrushStateUndo first).
         history.push(
@@ -180,6 +191,7 @@ class AntiDupeUndoTest {
         storage = storage.deletePreset(2);
         assertFalse(storage.presetAt(2).isPresent());
         assertTrue(storage.hasActiveConfig());
+        assertEquals(1.0F, storage.itemModelState());
 
         // Step 2: Clear active config (record BrushStateUndo first).
         history.push(
@@ -189,6 +201,7 @@ class AntiDupeUndoTest {
         storage = storage.clearActiveConfig();
         assertFalse(storage.hasActiveConfig());
         assertFalse(storage.presetAt(2).isPresent());
+        assertEquals(0.0F, storage.itemModelState());
 
         // Undo #1: restores active config (preset slot 2 still deleted at this point).
         Optional<UndoEntry> firstPop = history.popLatestValid(120L, 6000L);
@@ -198,14 +211,16 @@ class AntiDupeUndoTest {
         assertTrue(storage.hasActiveConfig());
         assertEquals("speed_profile", storage.activeConfig().get().displayLabel());
         assertFalse(storage.presetAt(2).isPresent());
+        assertEquals(1.0F, storage.itemModelState());
 
-        // Undo #2: restores deleted preset slot 2.
+        // Undo #2: restores deleted preset slot 2 and its color state.
         Optional<UndoEntry> secondPop = history.popLatestValid(130L, 6000L);
         assertTrue(secondPop.isPresent());
         BrushStateUndo undoDelete = assertInstanceOf(BrushStateUndo.class, secondPop.get());
         storage = undoDelete.previousState();
         assertTrue(storage.presetAt(2).isPresent());
         assertEquals("speed_profile", storage.presetAt(2).get().displayLabel());
+        assertEquals(4.0F, storage.itemModelState());
         assertEquals(0, history.size());
     }
 

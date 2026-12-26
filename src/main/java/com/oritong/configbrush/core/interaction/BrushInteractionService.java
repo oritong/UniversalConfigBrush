@@ -630,6 +630,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
     }
 
     private static void sendFeedback(ServerPlayer player, S2CBrushFeedbackPacket packet) {
+        player.inventoryMenu.broadcastChanges();
         BrushNetwork.sendToPlayer(player, packet);
     }
 

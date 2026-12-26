@@ -63,13 +63,18 @@ public final class ConfigBrushClient {
     }
 
     private static void onClientSetup(FMLClientSetupEvent event) {
-        event.enqueueWork(() -> BrushItemAccess.item().ifPresent(item ->
+        event.enqueueWork(() -> BrushItemAccess.item().ifPresent(item -> {
             ItemProperties.register(
                 item,
                 ConfigBrushMod.id("has_config"),
                 (stack, level, entity, seed) -> BrushComponents.hasActiveConfig(stack) ? 1.0F : 0.0F
-            )
-        ));
+            );
+            ItemProperties.register(
+                item,
+                ConfigBrushMod.id("brush_state"),
+                (stack, level, entity, seed) -> BrushComponents.get(stack).itemModelState()
+            );
+        }));
     }
 
     private static void onRegisterItemDecorations(RegisterItemDecorationsEvent event) {

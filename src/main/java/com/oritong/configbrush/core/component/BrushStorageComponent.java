@@ -20,6 +20,7 @@ import java.util.Optional;
 public record BrushStorageComponent(
     Optional<BrushConfigData> activeConfig,
     int selectedPresetIndex,
+    int activePresetSlot,
     List<Optional<BrushConfigData>> presets,
     BrushMode mode,
     boolean applyConsumables,
@@ -27,6 +28,7 @@ public record BrushStorageComponent(
     Optional<BlockPos> boxAnchorPos
 ) {
     public static final int PRESET_COUNT = 8;
+    public static final int NO_ACTIVE_PRESET = -1;
 
     private static final Codec<Optional<BrushConfigData>> PRESET_SLOT_CODEC = RecordCodecBuilder.create(instance ->
         instance.group(
@@ -37,6 +39,7 @@ public record BrushStorageComponent(
     public static final Codec<BrushStorageComponent> CODEC = RecordCodecBuilder.create(instance -> instance.group(
         BrushConfigData.CODEC.optionalFieldOf("active_config").forGetter(BrushStorageComponent::activeConfig),
         Codec.INT.optionalFieldOf("selected_preset_index", 0).forGetter(BrushStorageComponent::selectedPresetIndex),
+        Codec.INT.optionalFieldOf("active_preset_slot", NO_ACTIVE_PRESET).forGetter(BrushStorageComponent::activePresetSlot),
         PRESET_SLOT_CODEC.listOf().optionalFieldOf("presets", emptyPresets()).forGetter(BrushStorageComponent::presets),
         BrushMode.CODEC.optionalFieldOf("mode", BrushMode.SINGLE).forGetter(BrushStorageComponent::mode),
         Codec.BOOL.optionalFieldOf("apply_consumables", true).forGetter(BrushStorageComponent::applyConsumables),
@@ -52,6 +55,7 @@ public record BrushStorageComponent(
     public static final BrushStorageComponent EMPTY = new BrushStorageComponent(
         Optional.empty(),
         0,
+        NO_ACTIVE_PRESET,
         emptyPresets(),
         BrushMode.SINGLE,
         true,
@@ -62,6 +66,9 @@ public record BrushStorageComponent(
     public BrushStorageComponent {
         activeConfig = activeConfig == null ? Optional.empty() : activeConfig;
         selectedPresetIndex = normalizeSlot(selectedPresetIndex);
+        if (activeConfig.isEmpty() || activePresetSlot < 0 || activePresetSlot >= PRESET_COUNT) {
+            activePresetSlot = NO_ACTIVE_PRESET;
+        }
         presets = normalizePresets(presets);
         mode = mode == null ? BrushMode.SINGLE : mode;
         boxAnchorPos = boxAnchorPos == null ? Optional.empty() : boxAnchorPos.map(BlockPos::immutable);
@@ -94,6 +101,20 @@ public record BrushStorageComponent(
         return activeConfig.isPresent();
     }
 
+    /**
+     * Maps current brush state to item model override predicate value:
+     * 0.0 = empty, 1.0 = temporary copied config (black), 2.0..9.0 = active preset slots 0..7.
+     */
+    public float itemModelState() {
+        if (activeConfig.isEmpty()) {
+            return 0.0F;
+        }
+        if (activePresetSlot >= 0 && activePresetSlot < PRESET_COUNT) {
+            return 2.0F + activePresetSlot;
+        }
+        return 1.0F;
+    }
+
     public Optional<BrushConfigData> presetAt(int slotIndex) {
         return presets.get(normalizeSlot(slotIndex));
     }
@@ -112,6 +133,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             newActive == null ? Optional.empty() : newActive,
             selectedPresetIndex,
+            NO_ACTIVE_PRESET,
             presets,
             mode,
             applyConsumables,
@@ -128,6 +150,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             activeConfig,
             normalizeSlot(slotIndex),
+            activePresetSlot,
             presets,
             mode,
             applyConsumables,
@@ -138,11 +161,14 @@ public record BrushStorageComponent(
 
     public BrushStorageComponent withPreset(int slotIndex, Optional<BrushConfigData> data) {
         int slot = normalizeSlot(slotIndex);
+        Optional<BrushConfigData> safeData = data == null ? Optional.empty() : data;
         List<Optional<BrushConfigData>> updated = new ArrayList<>(presets);
-        updated.set(slot, data == null ? Optional.empty() : data);
+        updated.set(slot, safeData);
+        int nextActivePreset = (safeData.isEmpty() && activePresetSlot == slot) ? NO_ACTIVE_PRESET : activePresetSlot;
         return new BrushStorageComponent(
             activeConfig,
             selectedPresetIndex,
+            nextActivePreset,
             updated,
             mode,
             applyConsumables,
@@ -153,9 +179,11 @@ public record BrushStorageComponent(
 
     public BrushStorageComponent loadPresetToActive(int slotIndex) {
         int slot = normalizeSlot(slotIndex);
+        Optional<BrushConfigData> loaded = presets.get(slot);
         return new BrushStorageComponent(
-            presets.get(slot),
+            loaded,
             slot,
+            loaded.isPresent() ? slot : NO_ACTIVE_PRESET,
             presets,
             mode,
             applyConsumables,
@@ -174,6 +202,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             activeConfig,
             slot,
+            slot,
             updated,
             mode,
             applyConsumables,
@@ -186,9 +215,11 @@ public record BrushStorageComponent(
         int slot = normalizeSlot(slotIndex);
         List<Optional<BrushConfigData>> updated = new ArrayList<>(presets);
         updated.set(slot, Optional.empty());
+        int nextActivePreset = (activePresetSlot == slot) ? NO_ACTIVE_PRESET : activePresetSlot;
         return new BrushStorageComponent(
             activeConfig,
             slot,
+            nextActivePreset,
             updated,
             mode,
             applyConsumables,
@@ -203,6 +234,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             activeConfig,
             selectedPresetIndex,
+            activePresetSlot,
             presets,
             resolved,
             applyConsumables,
@@ -219,6 +251,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             activeConfig,
             selectedPresetIndex,
+            activePresetSlot,
             presets,
             mode,
             enabled,
@@ -231,6 +264,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             activeConfig,
             selectedPresetIndex,
+            activePresetSlot,
             presets,
             mode,
             applyConsumables,
@@ -243,6 +277,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             activeConfig,
             selectedPresetIndex,
+            activePresetSlot,
             presets,
             mode,
             applyConsumables,
@@ -255,6 +290,7 @@ public record BrushStorageComponent(
         buf.writeBoolean(activeConfig.isPresent());
         activeConfig.ifPresent(cfg -> cfg.encode(buf));
         buf.writeVarInt(selectedPresetIndex);
+        buf.writeVarInt(activePresetSlot);
         for (int i = 0; i < PRESET_COUNT; i++) {
             Optional<BrushConfigData> preset = presets.get(i);
             buf.writeBoolean(preset.isPresent());
@@ -272,6 +308,7 @@ public record BrushStorageComponent(
             ? Optional.of(BrushConfigData.decode(buf))
             : Optional.empty();
         int selectedIndex = buf.readVarInt();
+        int activePreset = buf.readVarInt();
         List<Optional<BrushConfigData>> presets = new ArrayList<>(PRESET_COUNT);
         for (int i = 0; i < PRESET_COUNT; i++) {
             presets.add(buf.readBoolean() ? Optional.of(BrushConfigData.decode(buf)) : Optional.empty());
@@ -285,6 +322,7 @@ public record BrushStorageComponent(
         return new BrushStorageComponent(
             active,
             selectedIndex,
+            activePreset,
             presets,
             mode,
             applyConsumables,
