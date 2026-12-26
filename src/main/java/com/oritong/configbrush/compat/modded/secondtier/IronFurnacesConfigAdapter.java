@@ -10,6 +10,7 @@ import com.oritong.configbrush.api.RelativeFacingUtil;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
@@ -146,15 +147,16 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString("source_facing"));
         Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
 
-        if (fs != null && payload.contains("side_settings")) {
+        if (fs != null && payload.contains("side_settings", Tag.TAG_COMPOUND)) {
             CompoundTag sides = payload.getCompound("side_settings");
             for (String key : sides.getAllKeys()) {
                 Direction raw = ReflectiveBridge.parseDirection(key);
                 if (raw == null) continue;
                 Direction target = options.relativeFacing() ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
+                if (target == null) continue;
                 int want = sides.getInt(key);
                 int cur = ReflectiveBridge.asInt(ReflectiveBridge.invokeAny(fs, "get", target.ordinal()).orElse(-1), -1);
-                if (cur != want) {
+                if (cur >= 0 && cur != want) {
                     ReflectiveBridge.invokeAny(fs, "set", target.ordinal(), want);
                     modified = true;
                 }
@@ -163,7 +165,7 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
             modified |= setSetting(fs, payload, "auto_output", 7);
             modified |= setSetting(fs, payload, "rs_mode", 8);
             modified |= setSetting(fs, payload, "rs_com", 9);
-        } else if (payload.contains("nbt_flags")) {
+        } else if (payload.contains("nbt_flags", Tag.TAG_COMPOUND)) {
             CompoundTag patch = new CompoundTag();
             CompoundTag flags = payload.getCompound("nbt_flags");
             for (String key : SAFE_KEYS) {
@@ -176,6 +178,7 @@ public final class IronFurnacesConfigAdapter implements IConfigAdapter {
         }
 
         if (!modified) return ApplyResult.noChange("Iron Furnace unchanged");
+        ReflectiveBridge.invoke(be, "forceUpdate");
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Iron Furnace configuration");
     }

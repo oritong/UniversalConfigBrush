@@ -6,10 +6,14 @@ import com.oritong.configbrush.api.BrushConfigData;
 import com.oritong.configbrush.api.BrushContext;
 import com.oritong.configbrush.api.ConfigDiff;
 import com.oritong.configbrush.api.IConfigAdapter;
+import com.oritong.configbrush.api.RelativeFacingUtil;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
+import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -20,16 +24,18 @@ import java.util.Set;
 
 /**
  * Soft-compat adapter for Just Dire Things 1.21.1 ({@code com.direwolf20.justdirethings}).
- * Supports redstone mode, area/offset/filter settings, tick speed, and direction configs via whitelisted keys only.
+ * Mirrors the whitelisted settings copied by JDT's machine settings copier (redstone, area,
+ * offsets, filter settings, tick speed, direction) without invoking item use handlers or chat output.
  */
 public final class JustDireThingsConfigAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "justdirethings");
     private static final String PKG_JDT = "com.direwolf20.justdirethings.common.blockentities.";
+    private static final String KEY_SOURCE_FACING = "source_facing";
 
     private static final Set<String> SAFE_KEYS = Set.of(
         "redstoneMode", "redstoneSettings", "areaSettings", "filterSettings",
         "tickSpeed", "direction", "allowlist", "compareNBT", "xOffset", "yOffset", "zOffset",
-        "xSize", "ySize", "zSize", "renderArea"
+        "xSize", "ySize", "zSize", "renderArea", "xRadius", "yRadius", "zRadius"
     );
 
     @Override
@@ -55,12 +61,16 @@ public final class JustDireThingsConfigAdapter implements IConfigAdapter {
         CompoundTag settings = new CompoundTag();
         ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).ifPresent(full -> {
             for (String key : SAFE_KEYS) {
-                if (full.contains(key)) settings.put(key, full.get(key).copy());
+                if (full.contains(key)) {
+                    Tag tag = full.get(key);
+                    if (tag != null) settings.put(key, tag.copy());
+                }
             }
         });
         if (settings.isEmpty()) return Optional.empty();
+        ctx.targetHorizontalFacing().ifPresent(dir -> settings.putString(KEY_SOURCE_FACING, dir.getSerializedName()));
         Map<String, String> summary = new LinkedHashMap<>();
-        summary.put("settings", String.valueOf(settings.size()));
+        summary.put("settings", String.valueOf(settings.contains(KEY_SOURCE_FACING) ? settings.size() - 1 : settings.size()));
         return Optional.of(new BrushConfigData(
             BrushConfigData.CURRENT_SCHEMA_VERSION,
             ID,
@@ -79,9 +89,12 @@ public final class JustDireThingsConfigAdapter implements IConfigAdapter {
         CompoundTag want = data.virtualPayload();
         CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        Direction srcFacing = ReflectiveBridge.parseDirection(want.getString(KEY_SOURCE_FACING));
+        Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
         for (String key : want.getAllKeys()) {
             if (!SAFE_KEYS.contains(key)) continue;
-            if (!cur.contains(key) || !cur.get(key).equals(want.get(key))) {
+            Tag wantVal = remapDirectionTag(key, want.get(key), srcFacing, tgtFacing, options.relativeFacing());
+            if (!cur.contains(key) || !cur.get(key).equals(wantVal)) {
                 changes.add(new ConfigDiff.DiffEntry(key, cur.contains(key) ? "current" : "unset", "blueprint"));
             }
         }
@@ -96,12 +109,45 @@ public final class JustDireThingsConfigAdapter implements IConfigAdapter {
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag patch = new CompoundTag();
         CompoundTag want = data.virtualPayload();
+        CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+        Direction srcFacing = ReflectiveBridge.parseDirection(want.getString(KEY_SOURCE_FACING));
+        Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
         for (String key : want.getAllKeys()) {
-            if (SAFE_KEYS.contains(key)) patch.put(key, want.get(key).copy());
+            if (!SAFE_KEYS.contains(key)) continue;
+            Tag val = remapDirectionTag(key, want.get(key), srcFacing, tgtFacing, options.relativeFacing());
+            if (val != null && (!cur.contains(key) || !cur.get(key).equals(val))) {
+                patch.put(key, val.copy());
+            }
         }
         if (patch.isEmpty()) return ApplyResult.noChange("Just Dire Things config unchanged");
         ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
+        ReflectiveBridge.invoke(be, "markDirtyClient");
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Just Dire Things configuration");
+    }
+
+    private static @Nullable Tag remapDirectionTag(
+        String key,
+        @Nullable Tag raw,
+        @Nullable Direction srcFacing,
+        @Nullable Direction tgtFacing,
+        boolean relativeFacing
+    ) {
+        if (!relativeFacing || raw == null || !key.equals("direction") || srcFacing == null || tgtFacing == null) {
+            return raw;
+        }
+        if (raw.getId() == Tag.TAG_INT) {
+            Direction orig = Direction.from3DDataValue(((net.minecraft.nbt.IntTag) raw).getAsInt());
+            Direction remapped = RelativeFacingUtil.remap(orig, srcFacing, tgtFacing);
+            return net.minecraft.nbt.IntTag.valueOf(remapped.get3DDataValue());
+        }
+        if (raw.getId() == Tag.TAG_STRING) {
+            Direction orig = ReflectiveBridge.parseDirection(raw.getAsString());
+            if (orig != null) {
+                Direction remapped = RelativeFacingUtil.remap(orig, srcFacing, tgtFacing);
+                return net.minecraft.nbt.StringTag.valueOf(remapped.getSerializedName());
+            }
+        }
+        return raw;
     }
 }

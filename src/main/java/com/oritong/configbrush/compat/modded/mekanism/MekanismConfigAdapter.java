@@ -15,10 +15,14 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.capabilities.BlockCapability;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Method;
@@ -30,22 +34,21 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Native soft-compat adapter for Mekanism 1.21.1 (verified against Mekanism-1.21.x source).
+ * Soft-compat adapter for Mekanism 1.21.1 and addons exposing {@code IConfigCardAccess}.
  *
- * <p>Supports:
- * <ul>
- *   <li>6-side IO configuration ({@code ISideConfiguration} -> {@code TileComponentConfig} -> {@code ConfigInfo})</li>
- *   <li>Auto-eject toggles per {@code TransmissionType} ({@code ConfigInfo#isEjecting/setEjecting})</li>
- *   <li>Redstone control mode ({@code IRedstoneControl#getControlType/setControlType})</li>
- *   <li>Chemical/Gas dump mode ({@code dumpMode} / {@code getDumpMode/setDumpMode})</li>
- *   <li>Physical upgrades via {@code TileComponentUpgrade} (Speed, Energy, Filter, Chemical/Gas, Muffling,
- *       Anchor, Stone Generator) with strict anti-dupe deduction and exact physical undo extraction.</li>
- * </ul>
+ * <p>Bridges Mekanism's native {@code Capabilities.CONFIG_CARD} capability directly via
+ * {@code getConfigurationData(provider, player)} / {@code setConfigurationData(provider, player, nbt)}
+ * + {@code configurationDataSet()} (never invoking {@code ItemConfigurationCard.useOn}, so zero
+ * chat spam). Inventory, upgrade, energy, tank, and security keys are stripped from config card
+ * NBT before capture and import. Physical upgrades are synced strictly via {@link UpgradeSyncHelper}
+ * with real extraction on undo.
  */
 public final class MekanismConfigAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "mekanism");
     private static final String UPGRADE_PREFIX = "mek_upgrade";
 
+    private static final String CLS_CAPABILITIES = "mekanism.common.capabilities.Capabilities";
+    private static final String CLS_CONFIG_CARD_ACCESS = "mekanism.api.IConfigCardAccess";
     private static final String CLS_SIDE_CONFIG = "mekanism.common.tile.interfaces.ISideConfiguration";
     private static final String CLS_REDSTONE = "mekanism.common.tile.interfaces.IRedstoneControl";
     private static final String CLS_REDSTONE_ENUM = "mekanism.common.tile.interfaces.IRedstoneControl$RedstoneControl";
@@ -57,11 +60,39 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
     private static final String CLS_UPGRADE_UTILS = "mekanism.common.util.UpgradeUtils";
 
     private static final String KEY_SOURCE_DIR = "source_facing";
+    private static final String KEY_CARD_DATA = "config_card_data";
+    private static final String KEY_CARD_TYPE = "config_card_type";
     private static final String KEY_SIDES = "sides";
     private static final String KEY_EJECT = "eject";
     private static final String KEY_REDSTONE = "redstone_mode";
     private static final String KEY_DUMP_MODE = "dump_mode";
     private static final String KEY_UPGRADES = "upgrades";
+
+    /**
+     * Disallowed keys stripped from Mekanism {@code IConfigCardAccess} NBT to prevent copying
+     * physical upgrades, inventories, energy, tanks, or security ownership.
+     */
+    public static final Set<String> DISALLOWED_CARD_KEYS = Set.of(
+        "items",
+        "upgrades",
+        "component_upgrade",
+        "energy_containers",
+        "energy",
+        "fluid_tanks",
+        "chemical_tanks",
+        "gas_tanks",
+        "infusion_tanks",
+        "pigment_tanks",
+        "slurry_tanks",
+        "security_mode",
+        "component_security",
+        "owner",
+        "custom_name",
+        "data_name",
+        "data_type",
+        "progress",
+        "stored"
+    );
 
     @Override
     public ResourceLocation id() {
@@ -75,6 +106,9 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
     @Override
     public boolean supports(BrushContext ctx) {
+        if (resolveConfigCardAccess(ctx) != null) {
+            return true;
+        }
         BlockEntity be = ctx.blockEntity();
         if (be == null) {
             return false;
@@ -86,20 +120,44 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
     @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
+        Object cardAccess = resolveConfigCardAccess(ctx);
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (cardAccess == null && (be == null || !supports(ctx))) {
             return Optional.empty();
         }
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
 
-        Direction facing = getMekanismDirection(be, ctx);
+        Direction facing = be != null ? getMekanismDirection(be, ctx) : ctx.targetHorizontalFacing().orElse(null);
         if (facing != null) {
             payload.putString(KEY_SOURCE_DIR, facing.getSerializedName());
         }
 
-        // 1. Side IO & auto-eject
-        if (ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
+        // 1. Native IConfigCardAccess capability export (sanitized)
+        if (cardAccess != null) {
+            Object rawObj = ReflectiveBridge.invoke(
+                cardAccess,
+                "getConfigurationData",
+                new Class<?>[]{net.minecraft.core.HolderLookup.Provider.class, Player.class},
+                ctx.level().registryAccess(),
+                ctx.player()
+            ).orElse(null);
+            if (rawObj instanceof CompoundTag rawTag && !rawTag.isEmpty()) {
+                CompoundTag sanitized = sanitizeConfigCardData(rawTag);
+                if (!sanitized.isEmpty()) {
+                    payload.put(KEY_CARD_DATA, sanitized);
+                    summary.put("card_keys", String.valueOf(sanitized.size()));
+                }
+            }
+            Object dataTypeObj = ReflectiveBridge.invoke(cardAccess, "getConfigurationDataType").orElse(null);
+            if (dataTypeObj instanceof Block block) {
+                ResourceLocation blockId = BuiltInRegistries.BLOCK.getKey(block);
+                payload.putString(KEY_CARD_TYPE, blockId.toString());
+            }
+        }
+
+        // 2. Side IO & auto-eject (kept explicitly so relative facing works accurately)
+        if (be != null && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
             Object configComp = ReflectiveBridge.invoke(be, "getConfig").orElse(null);
             if (configComp != null) {
                 CompoundTag sidesTag = new CompoundTag();
@@ -144,8 +202,8 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        // 2. Redstone control
-        if (ReflectiveBridge.isInstance(be, CLS_REDSTONE)) {
+        // 3. Redstone control
+        if (be != null && ReflectiveBridge.isInstance(be, CLS_REDSTONE)) {
             Object mode = ReflectiveBridge.invoke(be, "getControlType").orElse(null);
             if (mode instanceof Enum<?> e) {
                 payload.putString(KEY_REDSTONE, e.name());
@@ -153,21 +211,25 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        // 3. Dump mode (e.g. chemical/fluid machines with GasMode/dumping)
-        Object dumpMode = readDumpMode(be);
-        if (dumpMode instanceof Enum<?> e) {
-            payload.putString(KEY_DUMP_MODE, e.name());
-            summary.put("dump_mode", e.name());
+        // 4. Dump mode
+        if (be != null) {
+            Object dumpMode = readDumpMode(be);
+            if (dumpMode instanceof Enum<?> e) {
+                payload.putString(KEY_DUMP_MODE, e.name());
+                summary.put("dump_mode", e.name());
+            }
         }
 
-        // 4. Physical upgrades
-        Map<ResourceLocation, Integer> upgrades = readInstalledUpgrades(be);
+        // 5. Physical upgrades (never inside config card NBT)
         List<ConsumableRequirement> consumables = List.of();
-        if (!upgrades.isEmpty()) {
-            payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
-            consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
-            int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
-            summary.put("upgrades", String.valueOf(total));
+        if (be != null) {
+            Map<ResourceLocation, Integer> upgrades = readInstalledUpgrades(be);
+            if (!upgrades.isEmpty()) {
+                payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
+                consumables = UpgradeSyncHelper.buildRequirements(UPGRADE_PREFIX, upgrades);
+                int total = upgrades.values().stream().mapToInt(Integer::intValue).sum();
+                summary.put("upgrades", String.valueOf(total));
+            }
         }
 
         if (payload.isEmpty() || (payload.size() == 1 && payload.contains(KEY_SOURCE_DIR))) {
@@ -186,8 +248,9 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        Object cardAccess = resolveConfigCardAccess(ctx);
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (cardAccess == null && (be == null || !supports(ctx))) {
             return ConfigDiff.incompatible("Not a configurable Mekanism machine");
         }
         CompoundTag payload = data.virtualPayload();
@@ -195,9 +258,27 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         Direction sourceFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_DIR));
-        Direction targetFacing = getMekanismDirection(be, ctx);
+        Direction targetFacing = be != null ? getMekanismDirection(be, ctx) : ctx.targetHorizontalFacing().orElse(null);
 
-        if (payload.contains(KEY_SIDES) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
+        if (payload.contains(KEY_CARD_DATA, Tag.TAG_COMPOUND) && cardAccess != null) {
+            if (isCardDataCompatible(cardAccess, payload)) {
+                CompoundTag wantCard = sanitizeConfigCardData(payload.getCompound(KEY_CARD_DATA));
+                // Avoid double-reporting keys already diffed explicitly below
+                if (payload.contains(KEY_SIDES)) {
+                    wantCard.remove("component_config");
+                }
+                if (payload.contains(KEY_EJECT)) {
+                    wantCard.remove("component_ejector");
+                }
+                if (!wantCard.isEmpty()) {
+                    changes.add(new ConfigDiff.DiffEntry("config_card", "current", "blueprint"));
+                }
+            } else if (!payload.contains(KEY_SIDES) && !payload.contains(KEY_REDSTONE) && !payload.contains(KEY_UPGRADES)) {
+                return ConfigDiff.incompatible("Mekanism config card type mismatch");
+            }
+        }
+
+        if (be != null && payload.contains(KEY_SIDES) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
             Object configComp = ReflectiveBridge.invoke(be, "getConfig").orElse(null);
             Class<?> txClass = ReflectiveBridge.findClass(CLS_TRANSMISSION).orElse(null);
             Class<?> rsClass = ReflectiveBridge.findClass(CLS_RELATIVE_SIDE).orElse(null);
@@ -234,7 +315,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_EJECT) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
+        if (be != null && payload.contains(KEY_EJECT) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
             Object configComp = ReflectiveBridge.invoke(be, "getConfig").orElse(null);
             Class<?> txClass = ReflectiveBridge.findClass(CLS_TRANSMISSION).orElse(null);
             if (configComp != null && txClass != null) {
@@ -254,7 +335,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_REDSTONE) && ReflectiveBridge.isInstance(be, CLS_REDSTONE)) {
+        if (be != null && payload.contains(KEY_REDSTONE) && ReflectiveBridge.isInstance(be, CLS_REDSTONE)) {
             Object cur = ReflectiveBridge.invoke(be, "getControlType").orElse(null);
             String want = payload.getString(KEY_REDSTONE);
             if (cur instanceof Enum<?> curEnum && !curEnum.name().equalsIgnoreCase(want)) {
@@ -262,7 +343,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_DUMP_MODE)) {
+        if (be != null && payload.contains(KEY_DUMP_MODE)) {
             Object cur = readDumpMode(be);
             String want = payload.getString(KEY_DUMP_MODE);
             if (cur instanceof Enum<?> curEnum && !curEnum.name().equalsIgnoreCase(want)) {
@@ -270,7 +351,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_UPGRADES) && supportsUpgrades(be)) {
+        if (be != null && payload.contains(KEY_UPGRADES) && supportsUpgrades(be)) {
             Map<ResourceLocation, Integer> desired = filterSupportedUpgrades(be, UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES)));
             Map<ResourceLocation, Integer> current = readInstalledUpgrades(be);
             IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
@@ -302,20 +383,43 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
+        Object cardAccess = resolveConfigCardAccess(ctx);
         BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        if (cardAccess == null && (be == null || !supports(ctx))) {
             return ApplyResult.incompatible("Not a configurable Mekanism machine");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
+        boolean cardApplied = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         Direction sourceFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_DIR));
-        Direction targetFacing = getMekanismDirection(be, ctx);
+        Direction targetFacing = be != null ? getMekanismDirection(be, ctx) : ctx.targetHorizontalFacing().orElse(null);
 
-        // 1. Apply Side IO
-        if (payload.contains(KEY_SIDES) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
+        // 1. Native IConfigCardAccess capability import (sanitized, zero chat spam)
+        if (cardAccess != null && payload.contains(KEY_CARD_DATA, Tag.TAG_COMPOUND) && isCardDataCompatible(cardAccess, payload)) {
+            CompoundTag sanitized = sanitizeConfigCardData(payload.getCompound(KEY_CARD_DATA));
+            // When explicit relative side IO is present, let step 2 apply rotated sides cleanly.
+            if (be != null && payload.contains(KEY_SIDES) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
+                sanitized.remove("component_config");
+            }
+            if (!sanitized.isEmpty()) {
+                ReflectiveBridge.invoke(
+                    cardAccess,
+                    "setConfigurationData",
+                    new Class<?>[]{net.minecraft.core.HolderLookup.Provider.class, Player.class, CompoundTag.class},
+                    ctx.level().registryAccess(),
+                    ctx.player(),
+                    sanitized
+                );
+                cardApplied = true;
+                modified = true;
+            }
+        }
+
+        // 2. Apply explicit Side IO (with relative facing transformation)
+        if (be != null && payload.contains(KEY_SIDES) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
             Object configComp = ReflectiveBridge.invoke(be, "getConfig").orElse(null);
             Class<?> txClass = ReflectiveBridge.findClass(CLS_TRANSMISSION).orElse(null);
             Class<?> rsClass = ReflectiveBridge.findClass(CLS_RELATIVE_SIDE).orElse(null);
@@ -350,8 +454,8 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        // 2. Apply Auto-Eject
-        if (payload.contains(KEY_EJECT) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
+        // 3. Apply Auto-Eject
+        if (be != null && payload.contains(KEY_EJECT) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
             Object configComp = ReflectiveBridge.invoke(be, "getConfig").orElse(null);
             Class<?> txClass = ReflectiveBridge.findClass(CLS_TRANSMISSION).orElse(null);
             if (configComp != null && txClass != null) {
@@ -372,8 +476,8 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        // 3. Apply Redstone Control
-        if (payload.contains(KEY_REDSTONE) && ReflectiveBridge.isInstance(be, CLS_REDSTONE)) {
+        // 4. Apply Redstone Control
+        if (be != null && payload.contains(KEY_REDSTONE) && ReflectiveBridge.isInstance(be, CLS_REDSTONE)) {
             Class<?> rcClass = ReflectiveBridge.findClass(CLS_REDSTONE_ENUM).orElse(null);
             Object want = rcClass == null ? null : ReflectiveBridge.findEnumConstant(rcClass, payload.getString(KEY_REDSTONE)).orElse(null);
             if (want != null) {
@@ -387,15 +491,21 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             }
         }
 
-        // 4. Apply Dump Mode
-        if (payload.contains(KEY_DUMP_MODE)) {
+        // 5. Apply Dump Mode
+        if (be != null && payload.contains(KEY_DUMP_MODE)) {
             if (writeDumpMode(be, payload.getString(KEY_DUMP_MODE))) {
                 modified = true;
             }
         }
 
-        // 5. Apply Physical Upgrades (anti-dupe!)
-        if (options.applyConsumables() && !options.dryRun() && payload.contains(KEY_UPGRADES) && supportsUpgrades(be)) {
+        // Post-process native IConfigCardAccess once all virtual settings are applied
+        if (cardApplied) {
+            ReflectiveBridge.invoke(cardAccess, "configurationDataSet");
+        }
+
+        // 6. Apply Physical Upgrades (strictly via UpgradeSyncHelper + IConsumableProvider)
+        if (be != null && options.applyConsumables() && !options.dryRun()
+            && payload.contains(KEY_UPGRADES) && supportsUpgrades(be)) {
             Map<ResourceLocation, Integer> desired = filterSupportedUpgrades(be, UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES)));
             Map<ResourceLocation, Integer> current = readInstalledUpgrades(be);
             Object upgradeComp = ReflectiveBridge.invoke(be, "getComponent").orElse(null);
@@ -418,8 +528,10 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("Mekanism configuration unchanged");
         }
-        ReflectiveBridge.invoke(be, "markForSave");
-        ReflectiveBridge.invoke(be, "sendUpdatePacket");
+        if (be != null) {
+            ReflectiveBridge.invoke(be, "markForSave");
+            ReflectiveBridge.invoke(be, "sendUpdatePacket");
+        }
         markDirtyAndSync(ctx);
 
         if (!missing.isEmpty()) {
@@ -449,6 +561,67 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             markDirtyAndSync(ctx);
         }
         return extracted;
+    }
+
+    /**
+     * Strips disallowed inventory, upgrade, tank, energy, and security keys from Mekanism
+     * {@code IConfigCardAccess} NBT payloads.
+     */
+    public static CompoundTag sanitizeConfigCardData(@Nullable CompoundTag raw) {
+        CompoundTag out = new CompoundTag();
+        if (raw == null) {
+            return out;
+        }
+        for (String key : raw.getAllKeys()) {
+            if (DISALLOWED_CARD_KEYS.contains(key)) {
+                continue;
+            }
+            String lower = key.toLowerCase();
+            if (lower.contains("upgrade") || lower.contains("security") || lower.contains("tank")
+                || lower.contains("inventory") || lower.equals("owner")) {
+                continue;
+            }
+            Tag val = raw.get(key);
+            if (val != null) {
+                out.put(key, val.copy());
+            }
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static @Nullable Object resolveConfigCardAccess(BrushContext ctx) {
+        Optional<Object> capObj = ReflectiveBridge.getStaticField(CLS_CAPABILITIES, "CONFIG_CARD");
+        if (capObj.isPresent() && capObj.get() instanceof BlockCapability<?, ?> rawCap) {
+            try {
+                BlockCapability<Object, Direction> cap = (BlockCapability<Object, Direction>) rawCap;
+                Object found = ctx.level().getCapability(cap, ctx.pos(), ctx.clickedFace());
+                if (found != null && ReflectiveBridge.isInstance(found, CLS_CONFIG_CARD_ACCESS)) {
+                    return found;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        BlockEntity be = ctx.blockEntity();
+        if (be != null && ReflectiveBridge.isInstance(be, CLS_CONFIG_CARD_ACCESS)) {
+            return be;
+        }
+        return null;
+    }
+
+    private static boolean isCardDataCompatible(Object cardAccess, CompoundTag payload) {
+        if (!payload.contains(KEY_CARD_TYPE, Tag.TAG_STRING)) {
+            return true;
+        }
+        ResourceLocation blockId = ResourceLocation.tryParse(payload.getString(KEY_CARD_TYPE));
+        if (blockId == null || !BuiltInRegistries.BLOCK.containsKey(blockId)) {
+            return false;
+        }
+        Block sourceBlock = BuiltInRegistries.BLOCK.get(blockId);
+        return ReflectiveBridge.asBoolean(
+            ReflectiveBridge.invoke(cardAccess, "isConfigurationDataCompatible", new Class<?>[]{Block.class}, sourceBlock).orElse(false),
+            false
+        );
     }
 
     private static @Nullable Direction getMekanismDirection(BlockEntity be, BrushContext ctx) {
@@ -539,10 +712,6 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             ReflectiveBridge.invokeAny(upgradeComp, "addUpgrades", upgrade, stack.getCount()).orElse(0), 0);
     }
 
-    /**
-     * Removes up to {@code maxCount} upgrades from {@code TileComponentUpgrade.upgrades}
-     * and returns the extracted {@link ItemStack} via {@code UpgradeUtils.getStack}.
-     */
     @SuppressWarnings("unchecked")
     private static ItemStack extractUpgradeDirect(BlockEntity be, Object upgradeComp, ResourceLocation itemId, int maxCount) {
         if (maxCount <= 0) {

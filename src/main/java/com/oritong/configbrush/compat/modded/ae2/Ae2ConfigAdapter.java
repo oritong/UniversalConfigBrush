@@ -1,5 +1,6 @@
 package com.oritong.configbrush.compat.modded.ae2;
 
+import com.mojang.serialization.DataResult;
 import com.oritong.configbrush.api.ApplyOptions;
 import com.oritong.configbrush.api.ApplyResult;
 import com.oritong.configbrush.api.BrushConfigData;
@@ -13,9 +14,13 @@ import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import com.oritong.configbrush.compat.modded.util.UpgradeSyncHelper;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
+import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import org.jetbrains.annotations.Nullable;
@@ -25,35 +30,52 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Native soft-compat adapter for Applied Energistics 2 (1.21.1, verified against Applied-Energistics-2-1.21.1 source).
+ * Soft-compat adapter for Applied Energistics 2 1.21.1 and addons inheriting AE2 base classes
+ * (ExtendedAE, AdvancedAE, MEGA Cells, etc.).
  *
- * <p>Supports BOTH full-block machines (Pattern Provider, Interface, etc.) AND cable bus parts
- * (Import/Export/Storage Bus, Part Interface, Part Pattern Provider resolved via {@code IPartHost#getPart(clickedFace)}):
- * <ul>
- *   <li>Virtual settings via {@code IConfigurableObject#getConfigManager().exportSettings()/importSettings()}</li>
- *   <li>Virtual ghost filter configs via {@code IConfigInvHost#getConfig()} ({@code GenericStackInv}/{@code ConfigInventory})</li>
- *   <li>Priority via {@code IPriorityHost#getPriority()/setPriority()}</li>
- *   <li>Physical upgrade cards via {@code IUpgradeableObject#getUpgrades()} ({@code IUpgradeInventory}) with real
- *       consumption and strict anti-dupe physical extraction on undo.</li>
- * </ul>
+ * <p>Bridges AE2's native Memory Card API ({@code exportSettings}/{@code importSettings} with
+ * {@code SettingsFrom.MEMORY_CARD}) and serializes only non-item virtual {@code DataComponentMap}
+ * entries into plain {@link CompoundTag} payloads. Always passes {@code player = null} to
+ * {@code importSettings} so zero chat messages are emitted and AE2 never mutates physical upgrades
+ * behind {@link IConsumableProvider}. Physical upgrade cards are synced strictly via
+ * {@link UpgradeSyncHelper} with real extraction on undo.
  */
 public final class Ae2ConfigAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "ae2");
     private static final String UPGRADE_PREFIX = "ae2_card";
 
+    private static final String CLS_AE_BASE_BE = "appeng.blockentity.AEBaseBlockEntity";
+    private static final String CLS_AE_BASE_PART = "appeng.parts.AEBasePart";
+    private static final String CLS_SETTINGS_FROM = "appeng.util.SettingsFrom";
     private static final String CLS_CONFIGURABLE = "appeng.api.util.IConfigurableObject";
     private static final String CLS_UPGRADEABLE = "appeng.api.upgrades.IUpgradeableObject";
     private static final String CLS_PART_HOST = "appeng.api.parts.IPartHost";
     private static final String CLS_CONFIG_INV_HOST = "appeng.helpers.IConfigInvHost";
     private static final String CLS_PRIORITY_HOST = "appeng.helpers.IPriorityHost";
 
+    private static final String KEY_MEMORY_CARD = "memory_card_nbt";
     private static final String KEY_SETTINGS = "settings";
     private static final String KEY_PRIORITY = "priority";
     private static final String KEY_CONFIG_INV = "config_inv";
     private static final String KEY_UPGRADES = "upgrades";
+
+    /**
+     * Component IDs stripped from AE2 Memory Card snapshots before saving or importing.
+     * Upgrades are handled strictly via {@link UpgradeSyncHelper}, encoded patterns must never
+     * be duplicated or spawned, and display metadata/custom names are left untouched.
+     */
+    public static final Set<String> STRIPPED_MEMORY_CARD_KEYS = Set.of(
+        "ae2:exported_upgrades",
+        "ae2:exported_patterns",
+        "ae2:exported_settings_source",
+        "ae2:exported_custom_name",
+        "ae2:memory_card_colors",
+        "minecraft:custom_name"
+    );
 
     @Override
     public ResourceLocation id() {
@@ -68,12 +90,7 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
     @Override
     public boolean supports(BrushContext ctx) {
         Object target = resolveTarget(ctx);
-        if (target == null) {
-            return false;
-        }
-        return ReflectiveBridge.isInstance(target, CLS_CONFIGURABLE)
-            || ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)
-            || ReflectiveBridge.isInstance(target, CLS_CONFIG_INV_HOST);
+        return target != null && isConfigurableTarget(target);
     }
 
     @Override
@@ -85,7 +102,15 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
 
-        // 1. IConfigManager settings (blocking mode, redstone mode, fuzzy mode, scheduling mode, etc.)
+        // 1. Native AE2 Memory Card export (covers P2P frequency, level emitter, push direction,
+        //    ExtendedAE/AdvancedAE custom virtual settings, etc.)
+        CompoundTag cardTag = exportMemoryCardTag(target, ctx.level().registryAccess());
+        if (cardTag != null && !cardTag.isEmpty()) {
+            payload.put(KEY_MEMORY_CARD, cardTag);
+            summary.put("memory_card", String.valueOf(cardTag.size()));
+        }
+
+        // 2. Explicit IConfigManager settings for diff readability and non-AEBase addons
         Map<String, String> settings = readSettings(target);
         if (!settings.isEmpty()) {
             CompoundTag settingsTag = new CompoundTag();
@@ -94,21 +119,21 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
             summary.put("settings", String.valueOf(settings.size()));
         }
 
-        // 2. Priority
+        // 3. Priority
         if (ReflectiveBridge.isInstance(target, CLS_PRIORITY_HOST)) {
             int priority = ReflectiveBridge.asInt(ReflectiveBridge.invoke(target, "getPriority").orElse(0), 0);
             payload.putInt(KEY_PRIORITY, priority);
             summary.put("priority", String.valueOf(priority));
         }
 
-        // 3. ConfigInventory / GenericStackInv ghost filter keys (pure virtual!)
+        // 4. ConfigInventory / GenericStackInv ghost filter keys (pure virtual)
         CompoundTag configInvTag = writeConfigInv(target, ctx.level().registryAccess());
         if (configInvTag != null && !configInvTag.isEmpty()) {
             payload.put(KEY_CONFIG_INV, configInvTag);
             summary.put("filters", "configured");
         }
 
-        // 4. Physical upgrade cards
+        // 5. Physical upgrade cards (always handled outside Memory Card import)
         Map<ResourceLocation, Integer> upgrades = readUpgrades(target);
         List<ConsumableRequirement> consumables = List.of();
         if (!upgrades.isEmpty()) {
@@ -171,6 +196,23 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
             }
         }
 
+        if (payload.contains(KEY_MEMORY_CARD, Tag.TAG_COMPOUND)) {
+            CompoundTag wantCard = sanitizeMemoryCardTag(payload.getCompound(KEY_MEMORY_CARD));
+            CompoundTag curCard = exportMemoryCardTag(target, ctx.level().registryAccess());
+            for (String key : new TreeSet<>(wantCard.getAllKeys())) {
+                // Skip keys already surfaced cleanly above
+                if (key.equals("ae2:exported_settings")
+                    || key.equals("ae2:exported_priority")
+                    || key.equals("ae2:exported_config_inv")) {
+                    continue;
+                }
+                if (curCard == null || !curCard.contains(key) || !curCard.get(key).equals(wantCard.get(key))) {
+                    String label = key.contains(":") ? key.substring(key.indexOf(':') + 1) : key;
+                    changes.add(new ConfigDiff.DiffEntry(label, curCard != null && curCard.contains(key) ? "current" : "unset", "blueprint"));
+                }
+            }
+        }
+
         if (payload.contains(KEY_UPGRADES) && ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)) {
             Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
             Map<ResourceLocation, Integer> current = readUpgrades(target);
@@ -212,7 +254,15 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         boolean modified = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
-        // 1. Settings
+        // 1. Native AE2 Memory Card import (player = null -> zero chat spam & zero upgrade mutation)
+        if (payload.contains(KEY_MEMORY_CARD, Tag.TAG_COMPOUND) && supportsMemoryCardApi(target)) {
+            CompoundTag sanitized = sanitizeMemoryCardTag(payload.getCompound(KEY_MEMORY_CARD));
+            if (!sanitized.isEmpty() && importMemoryCardTag(target, sanitized, ctx.level().registryAccess())) {
+                modified = true;
+            }
+        }
+
+        // 2. Fallback/explicit settings (for addons not extending AEBase* or partial blueprints)
         if (payload.contains(KEY_SETTINGS) && ReflectiveBridge.isInstance(target, CLS_CONFIGURABLE)) {
             Object mgr = ReflectiveBridge.invoke(target, "getConfigManager").orElse(null);
             if (mgr != null) {
@@ -228,7 +278,7 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
             }
         }
 
-        // 2. Priority
+        // 3. Priority
         if (payload.contains(KEY_PRIORITY) && ReflectiveBridge.isInstance(target, CLS_PRIORITY_HOST)) {
             int cur = ReflectiveBridge.asInt(ReflectiveBridge.invoke(target, "getPriority").orElse(0), 0);
             int want = payload.getInt(KEY_PRIORITY);
@@ -238,15 +288,16 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
             }
         }
 
-        // 3. ConfigInventory ghost filters (pure virtual)
+        // 4. ConfigInventory ghost filters (pure virtual)
         if (payload.contains(KEY_CONFIG_INV) && ReflectiveBridge.isInstance(target, CLS_CONFIG_INV_HOST)) {
             if (readConfigInv(target, payload.getCompound(KEY_CONFIG_INV), ctx.level().registryAccess())) {
                 modified = true;
             }
         }
 
-        // 4. Physical upgrade cards
-        if (options.applyConsumables() && !options.dryRun() && payload.contains(KEY_UPGRADES) && ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)) {
+        // 5. Physical upgrade cards (anti-dupe, real delta accounting)
+        if (options.applyConsumables() && !options.dryRun()
+            && payload.contains(KEY_UPGRADES) && ReflectiveBridge.isInstance(target, CLS_UPGRADEABLE)) {
             Object upgradeInv = ReflectiveBridge.invoke(target, "getUpgrades").orElse(null);
             if (upgradeInv != null) {
                 Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
@@ -298,8 +349,30 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
     }
 
     /**
-     * Resolves either a cable bus part (via {@code IPartHost#getPart(clickedFace)}) or the BlockEntity itself.
+     * Strips upgrade, pattern, and display-only keys from an encoded AE2 Memory Card tag.
      */
+    public static CompoundTag sanitizeMemoryCardTag(@Nullable CompoundTag raw) {
+        CompoundTag out = new CompoundTag();
+        if (raw == null) {
+            return out;
+        }
+        for (String key : raw.getAllKeys()) {
+            if (STRIPPED_MEMORY_CARD_KEYS.contains(key)) {
+                continue;
+            }
+            // Extra defense against addon pattern/upgrade/inventory component keys
+            String lower = key.toLowerCase();
+            if (lower.contains("exported_upgrade") || lower.contains("exported_pattern")) {
+                continue;
+            }
+            Tag val = raw.get(key);
+            if (val != null) {
+                out.put(key, val.copy());
+            }
+        }
+        return out;
+    }
+
     private static @Nullable Object resolveTarget(BrushContext ctx) {
         BlockEntity be = ctx.blockEntity();
         if (be == null) {
@@ -321,10 +394,80 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         return isConfigurableTarget(be) ? be : null;
     }
 
+    private static boolean supportsMemoryCardApi(Object obj) {
+        return ReflectiveBridge.isInstance(obj, CLS_AE_BASE_BE)
+            || ReflectiveBridge.isInstance(obj, CLS_AE_BASE_PART);
+    }
+
     private static boolean isConfigurableTarget(Object obj) {
-        return ReflectiveBridge.isInstance(obj, CLS_CONFIGURABLE)
+        return supportsMemoryCardApi(obj)
+            || ReflectiveBridge.isInstance(obj, CLS_CONFIGURABLE)
             || ReflectiveBridge.isInstance(obj, CLS_UPGRADEABLE)
             || ReflectiveBridge.isInstance(obj, CLS_CONFIG_INV_HOST);
+    }
+
+    private static @Nullable CompoundTag exportMemoryCardTag(Object target, HolderLookup.Provider registries) {
+        if (!supportsMemoryCardApi(target)) {
+            return null;
+        }
+        Class<?> sfClass = ReflectiveBridge.findClass(CLS_SETTINGS_FROM).orElse(null);
+        Object memoryCardMode = sfClass == null ? null : ReflectiveBridge.findEnumConstant(sfClass, "MEMORY_CARD").orElse(null);
+        if (memoryCardMode == null) {
+            return null;
+        }
+        Object mapObj;
+        if (ReflectiveBridge.isInstance(target, CLS_AE_BASE_PART)) {
+            mapObj = ReflectiveBridge.invoke(target, "exportSettings", new Class<?>[]{sfClass}, memoryCardMode).orElse(null);
+        } else {
+            mapObj = ReflectiveBridge.invoke(
+                target,
+                "exportSettings",
+                new Class<?>[]{sfClass, Player.class},
+                memoryCardMode,
+                null
+            ).orElse(null);
+        }
+        if (!(mapObj instanceof DataComponentMap componentMap) || componentMap.isEmpty()) {
+            return null;
+        }
+        RegistryOps<Tag> ops = RegistryOps.create(NbtOps.INSTANCE, registries);
+        DataResult<Tag> encoded = DataComponentMap.CODEC.encodeStart(ops, componentMap);
+        Optional<Tag> tagOpt = encoded.result();
+        if (tagOpt.isEmpty() || !(tagOpt.get() instanceof CompoundTag compound)) {
+            return null;
+        }
+        return sanitizeMemoryCardTag(compound);
+    }
+
+    private static boolean importMemoryCardTag(Object target, CompoundTag sanitizedTag, HolderLookup.Provider registries) {
+        Class<?> sfClass = ReflectiveBridge.findClass(CLS_SETTINGS_FROM).orElse(null);
+        Object memoryCardMode = sfClass == null ? null : ReflectiveBridge.findEnumConstant(sfClass, "MEMORY_CARD").orElse(null);
+        if (memoryCardMode == null) {
+            return false;
+        }
+        RegistryOps<Tag> ops = RegistryOps.create(NbtOps.INSTANCE, registries);
+        DataResult<DataComponentMap> parsed = DataComponentMap.CODEC.parse(ops, sanitizedTag);
+        Optional<DataComponentMap> mapOpt = parsed.result();
+        if (mapOpt.isEmpty() || mapOpt.get().isEmpty()) {
+            return false;
+        }
+        CompoundTag before = exportMemoryCardTag(target, registries);
+        // Always pass player = null: prevents chat notifications and skips AE2's internal restoreUpgrades.
+        Optional<Object> mOpt = ReflectiveBridge.findMethod(
+            target.getClass(),
+            "importSettings",
+            sfClass,
+            DataComponentMap.class,
+            Player.class
+        ).map(m -> {
+            ReflectiveBridge.invokeMethod(m, target, memoryCardMode, mapOpt.get(), null);
+            return Boolean.TRUE;
+        });
+        if (mOpt.isEmpty()) {
+            return false;
+        }
+        CompoundTag after = exportMemoryCardTag(target, registries);
+        return before == null ? after != null && !after.isEmpty() : !before.equals(after);
     }
 
     private static Map<String, String> readSettings(Object target) {
@@ -434,10 +577,6 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         return original - remaining;
     }
 
-    /**
-     * Removes up to {@code maxCount} matching upgrade cards from {@code IUpgradeInventory},
-     * clearing each slot immediately via {@code setItemDirect(i, ItemStack.EMPTY)}.
-     */
     private static ItemStack extractCard(Object upgradeInv, ResourceLocation itemId, int maxCount) {
         if (maxCount <= 0) {
             return ItemStack.EMPTY;
@@ -458,8 +597,7 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
             if (take >= stack.getCount()) {
                 ReflectiveBridge.invokeAny(upgradeInv, "setItemDirect", i, ItemStack.EMPTY);
             } else {
-                ItemStack left = stack.copyWithCount(stack.getCount() - take);
-                ReflectiveBridge.invokeAny(upgradeInv, "setItemDirect", i, left);
+                ReflectiveBridge.invokeAny(upgradeInv, "setItemDirect", i, stack.copyWithCount(stack.getCount() - take));
             }
             if (accumulator.isEmpty()) {
                 accumulator = removed;

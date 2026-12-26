@@ -56,6 +56,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     private static final String CLS_REDSTONE_COMP = "aztech.modern_industrialization.machines.components.RedstoneControlComponent";
     private static final String CLS_OVERDRIVE_COMP = "aztech.modern_industrialization.machines.components.OverdriveComponent";
     private static final String CLS_CASING_COMP = "aztech.modern_industrialization.machines.components.CasingComponent";
+    private static final String CLS_ACTIVE_SHAPE_COMP = "aztech.modern_industrialization.machines.components.ActiveShapeComponent";
     private static final String CLS_REDSTONE_ITEM = "aztech.modern_industrialization.items.RedstoneControlModuleItem";
     private static final String CLS_PIPE_ENDPOINT = "aztech.modern_industrialization.pipes.api.PipeEndpointType";
 
@@ -80,6 +81,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     private static final String KEY_REDSTONE_MODULE = "redstone_module";
     private static final String KEY_OVERDRIVE_MODULE = "overdrive_module";
     private static final String KEY_CASING_ITEM = "casing_item";
+    private static final String KEY_ACTIVE_SHAPE = "active_shape";
     private static final String KEY_ITEM_PIPES = "item_pipes";
     private static final String KEY_FLUID_PIPES = "fluid_pipes";
 
@@ -242,6 +244,16 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             payload.putString(KEY_CASING_ITEM, casingId.toString());
             consumables.add(new ConsumableRequirement(SLOT_CASING, casingId, false, 1, null, true));
             summary.put("hull", casingId.getPath());
+        }
+
+        // Extended Industrialization / MI multiblock active shape (pure virtual)
+        Object shapeComp = getComponent(be, CLS_ACTIVE_SHAPE_COMP);
+        if (shapeComp != null) {
+            int activeShape = ReflectiveBridge.asInt(ReflectiveBridge.invoke(shapeComp, "getActiveShapeIndex").orElse(-1), -1);
+            if (activeShape >= 0) {
+                payload.putInt(KEY_ACTIVE_SHAPE, activeShape);
+                summary.put("active_shape", String.valueOf(activeShape));
+            }
         }
 
         return Optional.of(new BrushConfigData(
@@ -408,6 +420,16 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         if (payload.contains(KEY_FLUID_SLOTS, Tag.TAG_LIST)) {
             changes.add(new ConfigDiff.DiffEntry("fluid_slot_locks", "current", "blueprint"));
         }
+        if (payload.contains(KEY_ACTIVE_SHAPE)) {
+            Object shapeComp = getComponent(be, CLS_ACTIVE_SHAPE_COMP);
+            if (shapeComp != null) {
+                int curShape = ReflectiveBridge.asInt(ReflectiveBridge.invoke(shapeComp, "getActiveShapeIndex").orElse(-1), -1);
+                int wantShape = payload.getInt(KEY_ACTIVE_SHAPE);
+                if (curShape >= 0 && curShape != wantShape && isValidActiveShape(shapeComp, wantShape)) {
+                    changes.add(new ConfigDiff.DiffEntry("active_shape", String.valueOf(curShape), String.valueOf(wantShape)));
+                }
+            }
+        }
 
         if (options.applyConsumables()) {
             previewSingleUpgrade(be, CLS_UPGRADE_COMP, SLOT_UPGRADE_PREFIX,
@@ -566,6 +588,20 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
                             ReflectiveBridge.setField(slot, "lockedInstance", wantLocked ? lockFluid : null);
                             modified = true;
                         }
+                    }
+                }
+            }
+        }
+
+        // 2b. ActiveShapeComponent (Extended Industrialization / MI multiblocks, pure virtual)
+        if (payload.contains(KEY_ACTIVE_SHAPE)) {
+            Object shapeComp = getComponent(be, CLS_ACTIVE_SHAPE_COMP);
+            if (shapeComp != null) {
+                int wantShape = payload.getInt(KEY_ACTIVE_SHAPE);
+                int curShape = ReflectiveBridge.asInt(ReflectiveBridge.invoke(shapeComp, "getActiveShapeIndex").orElse(-1), -1);
+                if (curShape >= 0 && curShape != wantShape && isValidActiveShape(shapeComp, wantShape)) {
+                    if (ReflectiveBridge.setField(shapeComp, "activeShape", wantShape)) {
+                        modified = true;
                     }
                 }
             }
@@ -799,8 +835,53 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
                 ReflectiveBridge.invoke(be, "sync");
                 markDirtyAndSync(ctx);
             }
+        } else if (ReflectiveBridge.isInstance(be, CLS_PIPE_BE)) {
+            Object nodesObj = ReflectiveBridge.invoke(be, "getNodes").orElse(null);
+            if (nodesObj instanceof Set<?> nodes) {
+                for (Object node : nodes) {
+                    if (!ReflectiveBridge.isInstance(node, CLS_ITEM_NODE)) continue;
+                    Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
+                    if (!(connsObj instanceof List<?> conns)) continue;
+                    for (Object conn : conns) {
+                        if (ctx.clickedFace() != null && ReflectiveBridge.getField(conn, "direction").orElse(null) != ctx.clickedFace()) {
+                            continue;
+                        }
+                        out.addAll(UpgradeSyncHelper.extractForUndo(
+                            SLOT_PIPE_UPGRADE_PREFIX,
+                            deltas,
+                            (id, max) -> {
+                                ItemStack existing = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
+                                if (existing.isEmpty() || !id.equals(ReflectiveBridge.itemId(existing))) {
+                                    return ItemStack.EMPTY;
+                                }
+                                int take = Math.min(max, existing.getCount());
+                                ItemStack removed = existing.copyWithCount(take);
+                                if (take >= existing.getCount()) {
+                                    ReflectiveBridge.setField(conn, "upgradeStack", ItemStack.EMPTY);
+                                } else {
+                                    existing.shrink(take);
+                                }
+                                return removed;
+                            }
+                        ));
+                    }
+                }
+            }
+            if (!out.isEmpty()) {
+                ReflectiveBridge.invoke(be, "sync");
+                markDirtyAndSync(ctx);
+            }
         }
         return out;
+    }
+
+    private static boolean isValidActiveShape(Object shapeComp, int index) {
+        if (index < 0) return false;
+        Object shapesObj = ReflectiveBridge.getField(shapeComp, "shapeTemplates").orElse(null);
+        if (shapesObj instanceof Object[] arr) {
+            return index < arr.length;
+        }
+        return false;
     }
 
     private static void extractSingleComponent(BlockEntity be, String compClass, String setter, ConsumedDelta delta, List<ItemStack> out) {

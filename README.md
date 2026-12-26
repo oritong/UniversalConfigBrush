@@ -31,7 +31,7 @@
 | --- | --- | --- | --- |
 | [Choco Mocha Core](https://github.com/oritong/ChocoMochaCore) | 必需 | `[1.0.2,)` | 注册、网络、配置与提示封装 |
 | 原版 `1.21` 方块 | 内置 | - | 合成器锁格、告示牌/悬挂告示牌、中继器、比较器、音符盒 |
-| 科技模组软依赖 | 可选 | - | Modern Industrialization、Mekanism、AE2、Create、Flux Networks、Refined Storage 2、Pipez、Ender IO、Oritech、Powah!、Iron Furnaces、Modular Routers、PneumaticCraft、Just Dire Things |
+| 科技模组软依赖 | 可选 | - | AE2（含 ExtendedAE / AdvancedAE）、Mekanism（含附属）、Modern Industrialization（含 Extended Industrialization）、Create、Flux Networks、Refined Storage 2、Industrial Foregoing、Hostile Neural Networks、Productive Bees、Functional Storage、Sophisticated Storage、LaserIO、Ender Storage、DimStorage、Extreme Reactors、Actually Additions、Immersive Engineering、Pipez、Ender IO、Oritech、Powah!、Iron Furnaces、Modular Routers、PneumaticCraft、Just Dire Things（详见 [COMPAT_STATUS.md](src/main/java/com/oritong/configbrush/compat/modded/COMPAT_STATUS.md)） |
 | 公共前置基类软依赖 | 可选 | - | Titanium、McJtyLib、CyclopsCore（均按加载状态动态启用，缺省零报错） |
 
 ### 核心功能
@@ -129,7 +129,7 @@
 | --- | --- | --- | --- |
 | [Choco Mocha Core](https://github.com/oritong/ChocoMochaCore) | Required | `[1.0.2,)` | Registry, networking, config, and tooltip helpers |
 | Vanilla `1.21` Blocks | Built-in | - | Crafter slot locks, Signs & Hanging Signs, Repeater, Comparator, Note Block |
-| Tech Mod Adapters | Optional | - | Modern Industrialization, Mekanism, AE2, Create, Flux Networks, Refined Storage 2, Pipez, Ender IO, Oritech, Powah!, Iron Furnaces, Modular Routers, PneumaticCraft, Just Dire Things |
+| Tech Mod Adapters | Optional | - | AE2 (with ExtendedAE / AdvancedAE), Mekanism (and addons), Modern Industrialization (with Extended Industrialization), Create, Flux Networks, Refined Storage 2, Industrial Foregoing, Hostile Neural Networks, Productive Bees, Functional Storage, Sophisticated Storage, LaserIO, Ender Storage, DimStorage, Extreme Reactors, Actually Additions, Immersive Engineering, Pipez, Ender IO, Oritech, Powah!, Iron Furnaces, Modular Routers, PneumaticCraft, Just Dire Things (see [COMPAT_STATUS.md](src/main/java/com/oritong/configbrush/compat/modded/COMPAT_STATUS.md)) |
 | Shared Library Adapters | Optional | - | Titanium, McJtyLib, CyclopsCore (loaded dynamically behind `ModList` guards) |
 
 ### Features
