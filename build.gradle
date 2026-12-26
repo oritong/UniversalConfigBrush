@@ -107,6 +107,7 @@ tasks.named('test', Test).configure {
 
 tasks.named('jar', Jar).configure {
     from(rootProject.file('LICENSE'))
+    from(rootProject.file('ASSETS_CREDITS.md'))
     manifest {
         attributes([
             'Specification-Title'     : mod_id,

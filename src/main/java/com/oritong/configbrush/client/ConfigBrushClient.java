@@ -95,6 +95,7 @@ public final class ConfigBrushClient {
     }
 
     private static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        BrushClientInputHandler.reset();
         RadialMenuController.forceClose();
         DragPaintClientController.cancelActiveStroke();
         WorldPreviewRenderer.clearHighlights();

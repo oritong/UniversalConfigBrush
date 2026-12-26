@@ -23,12 +23,20 @@ import org.lwjgl.glfw.GLFW;
  */
 public final class BrushClientInputHandler {
     private static long lastRawUndoTick = Long.MIN_VALUE;
+    private static boolean sneakAttackConsumed = false;
 
     private BrushClientInputHandler() {
     }
 
+    public static void reset() {
+        sneakAttackConsumed = false;
+    }
+
     public static void onClientTickPost(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
+        if (!mc.options.keyAttack.isDown()) {
+            sneakAttackConsumed = false;
+        }
         RadialMenuController.tick(mc);
         DragPaintClientController.tick(mc);
 
@@ -68,10 +76,14 @@ public final class BrushClientInputHandler {
     }
 
     public static void onMouseButtonPre(InputEvent.MouseButton.Pre event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (event.getAction() == GLFW.GLFW_RELEASE
+            && mc.options.keyAttack.getKey().getValue() == event.getButton()) {
+            sneakAttackConsumed = false;
+        }
         if (!RadialMenuController.isOpen()) {
             return;
         }
-        Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || mc.screen != null) {
             return;
         }
@@ -137,11 +149,14 @@ public final class BrushClientInputHandler {
             return;
         }
 
-        // Shift + Left-Click cycles brush mode (Single -> Drag Paint -> Box Select)
+        // Shift + Left-Click cycles brush mode once per press (suppresses both startAttack and continueAttack)
         if (event.isAttack() && isShiftHeld(mc)) {
             event.setSwingHand(false);
             event.setCanceled(true);
-            BrushNetwork.sendToServer(C2SBrushActionPacket.of(C2SBrushActionPacket.Action.CYCLE_MODE, hand));
+            if (!sneakAttackConsumed) {
+                sneakAttackConsumed = true;
+                BrushNetwork.sendToServer(C2SBrushActionPacket.of(C2SBrushActionPacket.Action.CYCLE_MODE, hand));
+            }
             return;
         }
 
