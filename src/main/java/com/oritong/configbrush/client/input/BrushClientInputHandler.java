@@ -1,0 +1,169 @@
+package com.oritong.configbrush.client.input;
+
+import com.oritong.configbrush.api.BrushItemAccess;
+import com.oritong.configbrush.api.BrushMode;
+import com.oritong.configbrush.client.radial.RadialMenuController;
+import com.oritong.configbrush.core.component.BrushComponents;
+import com.oritong.configbrush.core.component.BrushStorageComponent;
+import com.oritong.configbrush.network.BrushNetwork;
+import com.oritong.configbrush.network.C2SBrushActionPacket;
+import com.oritong.configbrush.network.C2SUndoPacket;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.InputEvent;
+import org.lwjgl.glfw.GLFW;
+
+/**
+ * Coordinates client input for Universal Config Brush:
+ * radial mouse/scroll/undo routing, Shift+Scroll preset switching, Shift+Left-Click mode cycling,
+ * drag-paint initiation, and reliable Ctrl+Z undo even while Left Alt radial is open.
+ */
+public final class BrushClientInputHandler {
+    private static long lastRawUndoTick = Long.MIN_VALUE;
+
+    private BrushClientInputHandler() {
+    }
+
+    public static void onClientTickPost(ClientTickEvent.Post event) {
+        Minecraft mc = Minecraft.getInstance();
+        RadialMenuController.tick(mc);
+        DragPaintClientController.tick(mc);
+
+        if (mc.player == null || mc.level == null || mc.screen != null) {
+            drainUndoClicks();
+            return;
+        }
+
+        // Fallback for non-keyboard rebinds (e.g. mouse button bound to Undo)
+        boolean clicked = false;
+        while (BrushKeyMappings.UNDO.consumeClick()) {
+            clicked = true;
+        }
+        if (clicked && mc.level.getGameTime() != lastRawUndoTick) {
+            InteractionHand hand = BrushItemAccess.findHeldBrushHand(mc.player);
+            if (hand != null) {
+                BrushNetwork.sendToServer(new C2SUndoPacket(hand));
+            }
+        }
+    }
+
+    public static void onKeyInput(InputEvent.Key event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null || mc.screen != null) {
+            return;
+        }
+        if (!BrushKeyMappings.isUndoKeyPress(event)) {
+            return;
+        }
+        InteractionHand hand = BrushItemAccess.findHeldBrushHand(mc.player);
+        if (hand == null) {
+            return;
+        }
+        lastRawUndoTick = mc.level.getGameTime();
+        drainUndoClicks();
+        BrushNetwork.sendToServer(new C2SUndoPacket(hand));
+    }
+
+    public static void onMouseButtonPre(InputEvent.MouseButton.Pre event) {
+        if (!RadialMenuController.isOpen()) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.screen != null) {
+            return;
+        }
+        int button = event.getButton();
+        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+            if (event.getAction() == GLFW.GLFW_PRESS) {
+                RadialMenuController.onLeftClick();
+                event.setCanceled(true);
+            }
+        } else if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+            if (event.getAction() == GLFW.GLFW_PRESS) {
+                RadialMenuController.onRightClick();
+                event.setCanceled(true);
+            }
+        }
+    }
+
+    public static void onMouseScroll(InputEvent.MouseScrollingEvent event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.screen != null) {
+            return;
+        }
+        InteractionHand hand = BrushItemAccess.findHeldBrushHand(mc.player);
+        if (hand == null) {
+            return;
+        }
+
+        double delta = event.getScrollDeltaY();
+        if (RadialMenuController.isOpen()) {
+            if (delta != 0.0D) {
+                RadialMenuController.stepSlot(delta < 0.0D ? 1 : -1);
+            }
+            event.setCanceled(true);
+            return;
+        }
+
+        if (isShiftHeld(mc) && delta != 0.0D) {
+            C2SBrushActionPacket.Action action = delta < 0.0D
+                ? C2SBrushActionPacket.Action.SCROLL_PRESET_NEXT
+                : C2SBrushActionPacket.Action.SCROLL_PRESET_PREV;
+            BrushNetwork.sendToServer(C2SBrushActionPacket.of(action, hand));
+            event.setCanceled(true);
+        }
+    }
+
+    public static void onInteractionKeyTriggered(InputEvent.InteractionKeyMappingTriggered event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.screen != null) {
+            return;
+        }
+
+        // Belt-and-suspenders guard while radial is open
+        if (RadialMenuController.isOpen()) {
+            if (event.isAttack() || event.isUseItem()) {
+                event.setSwingHand(false);
+                event.setCanceled(true);
+            }
+            return;
+        }
+
+        InteractionHand hand = BrushItemAccess.findHeldBrushHand(mc.player);
+        if (hand == null) {
+            return;
+        }
+
+        // Shift + Left-Click cycles brush mode (Single -> Drag Paint -> Box Select)
+        if (event.isAttack() && isShiftHeld(mc)) {
+            event.setSwingHand(false);
+            event.setCanceled(true);
+            BrushNetwork.sendToServer(C2SBrushActionPacket.of(C2SBrushActionPacket.Action.CYCLE_MODE, hand));
+            return;
+        }
+
+        // Drag Paint mode: start stroke immediately on right-click and suppress vanilla block GUI opening
+        if (event.isUseItem() && !isShiftHeld(mc)) {
+            ItemStack brushStack = mc.player.getItemInHand(hand);
+            BrushStorageComponent storage = BrushComponents.get(brushStack);
+            if (storage.mode() == BrushMode.DRAG_PAINT && storage.hasActiveConfig()) {
+                DragPaintClientController.onUseTriggered(mc, hand);
+                event.setSwingHand(true);
+                event.setCanceled(true);
+            }
+        }
+    }
+
+    private static boolean isShiftHeld(Minecraft mc) {
+        return Screen.hasShiftDown() || (mc.player != null && mc.player.isShiftKeyDown());
+    }
+
+    private static void drainUndoClicks() {
+        while (BrushKeyMappings.UNDO.consumeClick()) {
+            // Drain queued clicks already handled by raw GLFW key-edge detection
+        }
+    }
+}

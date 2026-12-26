@@ -1,0 +1,106 @@
+package com.oritong.configbrush.api;
+
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.function.Consumer;
+
+/**
+ * Version-neutral configuration adapter contract.
+ * Adapters should only read and write {@link BrushConfigData} and {@link ConsumableRequirement}
+ * without depending directly on Minecraft's item component storage.
+ */
+public interface IConfigAdapter {
+    int PRIORITY_NATIVE_MOD = 1000;
+    int PRIORITY_COMMON_LIB = 500;
+    int PRIORITY_VANILLA = 300;
+    int PRIORITY_DATAPACK_MIN = 100;
+    int PRIORITY_DATAPACK_MAX = 199;
+
+    ResourceLocation id();
+
+    default int priority() {
+        return PRIORITY_NATIVE_MOD;
+    }
+
+    /**
+     * Zero-side-effect, low-overhead check safe for client crosshair preview.
+     */
+    boolean supports(BrushContext ctx);
+
+    Optional<BrushConfigData> capture(BrushContext ctx);
+
+    ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options);
+
+    ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options);
+
+    /**
+     * Transactional apply overload receiving an anti-dupe {@link IConsumableProvider}.
+     * Adapters that install physical upgrades/covers/consumables should override this method.
+     */
+    default ApplyResult apply(
+        BrushContext ctx,
+        BrushConfigData data,
+        ApplyOptions options,
+        IConsumableProvider consumables
+    ) {
+        return apply(ctx, data, options);
+    }
+
+    /**
+     * Extracts previously inserted consumables from the target machine during undo.
+     * Implementations should only return real ItemStacks actually removed from the machine.
+     */
+    default List<ItemStack> extractConsumablesForUndo(BrushContext ctx, List<ConsumedDelta> deltas) {
+        return List.of();
+    }
+
+    /**
+     * Restores a previous configuration snapshot during undo, physically extracting any
+     * remaining consumables first and delivering them to {@code refundConsumer}.
+     */
+    default boolean restoreFromUndo(
+        BrushContext ctx,
+        @Nullable BrushConfigData previousConfig,
+        List<ConsumedDelta> deltas,
+        Consumer<ItemStack> refundConsumer
+    ) {
+        if (deltas != null && !deltas.isEmpty()) {
+            List<ItemStack> extracted = extractConsumablesForUndo(ctx, deltas);
+            for (ItemStack stack : extracted) {
+                if (stack != null && !stack.isEmpty()) {
+                    refundConsumer.accept(stack);
+                }
+            }
+        }
+        if (previousConfig == null) {
+            return true;
+        }
+        ApplyResult restored = apply(
+            ctx.refreshed(),
+            previousConfig,
+            ApplyOptions.virtualOnly(ctx.clickedFace()),
+            IConsumableProvider.empty()
+        );
+        return restored.status() != CompatibilityStatus.INCOMPATIBLE
+            && restored.status() != CompatibilityStatus.REJECTED_NO_PERMISSION;
+    }
+
+    /**
+     * Helper ensuring BlockEntity persistence and client chunk sync after mutations.
+     */
+    default void markDirtyAndSync(BrushContext ctx) {
+        BlockEntity be = ctx.level().getBlockEntity(ctx.pos());
+        if (be != null) {
+            be.setChanged();
+        }
+        BlockState current = ctx.level().getBlockState(ctx.pos());
+        ctx.level().sendBlockUpdated(ctx.pos(), ctx.state(), current, Block.UPDATE_ALL);
+    }
+}
