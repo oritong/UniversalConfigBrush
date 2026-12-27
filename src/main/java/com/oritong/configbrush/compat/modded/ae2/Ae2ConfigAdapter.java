@@ -12,6 +12,7 @@ import com.oritong.configbrush.api.IConfigAdapter;
 import com.oritong.configbrush.api.IConsumableProvider;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import com.oritong.configbrush.compat.modded.util.UpgradeSyncHelper;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.component.DataComponentMap;
@@ -21,10 +22,18 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ItemLike;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,14 +44,13 @@ import java.util.TreeSet;
 
 /**
  * Soft-compat adapter for Applied Energistics 2 1.21.1 and addons inheriting AE2 base classes
- * (ExtendedAE, AdvancedAE, MEGA Cells, etc.).
+ * (ExtendedAE, AdvancedAE, MEGA Cells, MAE2, etc.).
  *
- * <p>Bridges AE2's native Memory Card API ({@code exportSettings}/{@code importSettings} with
- * {@code SettingsFrom.MEMORY_CARD}) and serializes only non-item virtual {@code DataComponentMap}
- * entries into plain {@link CompoundTag} payloads. Always passes {@code player = null} to
- * {@code importSettings} so zero chat messages are emitted and AE2 never mutates physical upgrades
- * behind {@link IConsumableProvider}. Physical upgrade cards are synced strictly via
- * {@link UpgradeSyncHelper} with real extraction on undo.
+ * <p>Uses {@code IPartHost.selectPartWorld(Vec3)} to accurately target individual cable bus parts
+ * without bleeding into the center cable or other faces, exposes tight part-level preview boxes via
+ * {@code IPart.getBoxes(IPartCollisionHelper)} rotated to the mounted {@code Direction}, bridges
+ * AE2's native Memory Card API for normal configurable blocks/parts, and keeps P2P tunnel payloads
+ * isolated for native Memory Card delegation via {@link Ae2P2pMemoryCardBridge}.
  */
 public final class Ae2ConfigAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "ae2");
@@ -50,6 +58,9 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
 
     private static final String CLS_AE_BASE_BE = "appeng.blockentity.AEBaseBlockEntity";
     private static final String CLS_AE_BASE_PART = "appeng.parts.AEBasePart";
+    private static final String CLS_IPART = "appeng.api.parts.IPart";
+    private static final String CLS_ICABLE_PART = "appeng.api.parts.ICablePart";
+    private static final String CLS_PART_COLLISION_HELPER = "appeng.api.parts.IPartCollisionHelper";
     private static final String CLS_SETTINGS_FROM = "appeng.util.SettingsFrom";
     private static final String CLS_CONFIGURABLE = "appeng.api.util.IConfigurableObject";
     private static final String CLS_UPGRADEABLE = "appeng.api.upgrades.IUpgradeableObject";
@@ -62,6 +73,12 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
     private static final String KEY_PRIORITY = "priority";
     private static final String KEY_CONFIG_INV = "config_inv";
     private static final String KEY_UPGRADES = "upgrades";
+
+    /**
+     * Resolved AE2 block entity or mounted cable-bus part with its attachment side.
+     */
+    public record SelectedTarget(Object target, @Nullable Direction partSide, boolean isPart) {
+    }
 
     /**
      * Component IDs stripped from AE2 Memory Card snapshots before saving or importing.
@@ -85,7 +102,8 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         "appflux",
         "appmek",
         "expatternprovider",
-        "ae2wtlib"
+        "ae2wtlib",
+        "mae2"
     );
 
     @Override
@@ -102,6 +120,28 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
     public boolean supports(BrushContext ctx) {
         Object target = resolveTarget(ctx);
         return target != null && isConfigurableTarget(target);
+    }
+
+    @Override
+    public List<AABB> getPreviewBoxes(BrushContext ctx) {
+        SelectedTarget selected = resolveSelectedTarget(ctx);
+        if (selected == null || !selected.isPart()) {
+            return List.of();
+        }
+        return collectPartBoxes(selected.target(), selected.partSide(), ctx.pos());
+    }
+
+    @Override
+    public @Nullable Object previewTargetKey(BrushContext ctx) {
+        BlockEntity be = ctx.blockEntity();
+        if (be == null || !ReflectiveBridge.isInstance(be, CLS_PART_HOST)) {
+            return ctx.clickedFace();
+        }
+        SelectedTarget selected = resolveSelectedTarget(ctx);
+        if (selected == null) {
+            return "cable_bus_none";
+        }
+        return selected.partSide() != null ? selected.partSide() : "cable_bus_center";
     }
 
     @Override
@@ -122,6 +162,11 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         if (target == null || !isConfigurableTarget(target)) {
             return false;
         }
+        boolean isP2pData = Ae2P2pMemoryCardBridge.isP2pPayload(data);
+        boolean isP2pTarget = Ae2P2pMemoryCardBridge.isP2pPart(target);
+        if (isP2pData || isP2pTarget) {
+            return isP2pData && isP2pTarget;
+        }
         if (isCompatibleNamespace(targetCtx.blockId().getNamespace(), data.sourceBlockId().getNamespace())) {
             return true;
         }
@@ -133,14 +178,15 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
 
     @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
-        Object target = resolveTarget(ctx);
-        if (target == null) {
+        SelectedTarget selected = resolveSelectedTarget(ctx);
+        if (selected == null) {
             return Optional.empty();
         }
+        Object target = selected.target();
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
 
-        // 1. Native AE2 Memory Card export (covers P2P frequency, level emitter, push direction,
+        // 1. Native AE2 Memory Card export (covers level emitter, push direction,
         //    ExtendedAE/AdvancedAE custom virtual settings, etc.)
         CompoundTag cardTag = exportMemoryCardTag(target, ctx.level().registryAccess());
         if (cardTag != null && !cardTag.isEmpty()) {
@@ -186,11 +232,14 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         if (payload.isEmpty()) {
             return Optional.empty();
         }
+        String displayLabel = selected.isPart()
+            ? resolvePartDisplayName(target, ctx.state())
+            : ctx.state().getBlock().getName().getString();
         return Optional.of(new BrushConfigData(
             BrushConfigData.CURRENT_SCHEMA_VERSION,
             ID,
             ctx.blockId(),
-            ctx.state().getBlock().getName().getString(),
+            displayLabel,
             payload,
             consumables,
             summary
@@ -206,6 +255,13 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         if (target == null) {
             return ConfigDiff.incompatible("Not a configurable AE2 block or cable part");
         }
+        if (Ae2P2pMemoryCardBridge.isP2pPayload(data)) {
+            return ConfigDiff.compatible(
+                List.of(new ConfigDiff.DiffEntry("p2p", "memory_card", "link")),
+                "P2P Memory Card ready"
+            );
+        }
+
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
@@ -312,6 +368,10 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         if (target == null) {
             return ApplyResult.incompatible("Not a configurable AE2 block or cable part");
         }
+        if (Ae2P2pMemoryCardBridge.isP2pPayload(data)) {
+            return ApplyResult.incompatible("P2P Memory Card must be applied via direct right-click");
+        }
+
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
@@ -452,25 +512,205 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
         return out;
     }
 
-    private static @Nullable Object resolveTarget(BrushContext ctx) {
-        BlockEntity be = ctx.blockEntity();
+    public static @Nullable SelectedTarget resolveSelectedTarget(BrushContext ctx) {
+        return resolveSelectedTarget(ctx.level(), ctx.pos(), ctx.clickedFace(), ctx.hitLocation());
+    }
+
+    public static @Nullable SelectedTarget resolveSelectedTarget(
+        Level level,
+        BlockPos pos,
+        @Nullable Direction clickedFace,
+        @Nullable Vec3 hitLocation
+    ) {
+        BlockEntity be = level.getBlockEntity(pos);
         if (be == null) {
             return null;
         }
         if (ReflectiveBridge.isInstance(be, CLS_PART_HOST)) {
-            Direction face = ctx.clickedFace();
-            if (face != null) {
-                Object part = ReflectiveBridge.invokeAny(be, "getPart", face).orElse(null);
-                if (part != null && isConfigurableTarget(part)) {
-                    return part;
+            if (hitLocation != null) {
+                Object selected = ReflectiveBridge.invoke(
+                    be,
+                    "selectPartWorld",
+                    new Class<?>[]{Vec3.class},
+                    hitLocation
+                ).orElse(null);
+                if (selected != null) {
+                    Object part = ReflectiveBridge.getField(selected, "part").orElse(null);
+                    Object sideObj = ReflectiveBridge.getField(selected, "side").orElse(null);
+                    Direction side = sideObj instanceof Direction dir ? dir : null;
+                    if (part != null && side != null && !isPlainCable(part) && isConfigurableTarget(part)) {
+                        return new SelectedTarget(part, side, true);
+                    }
+                    return null;
                 }
             }
-            Object center = ReflectiveBridge.invoke(be, "getPart", new Class<?>[]{Direction.class}, new Object[]{null}).orElse(null);
-            if (center != null && isConfigurableTarget(center)) {
-                return center;
+            if (clickedFace != null) {
+                Object part = ReflectiveBridge.invoke(
+                    be,
+                    "getPart",
+                    new Class<?>[]{Direction.class},
+                    clickedFace
+                ).orElse(null);
+                if (part != null && !isPlainCable(part) && isConfigurableTarget(part)) {
+                    return new SelectedTarget(part, clickedFace, true);
+                }
+            }
+            return null;
+        }
+        return isConfigurableTarget(be) ? new SelectedTarget(be, clickedFace, false) : null;
+    }
+
+    /**
+     * Collects the world-space selection bounding box for an AE2 {@code IPart} via
+     * {@code IPart.getBoxes(IPartCollisionHelper)}, rotating AE2's local {@code +Z} part
+     * coordinates to the part's mounted {@link Direction}. Merges sub-boxes into one tight
+     * union box so translucent fills never Z-fight on internal seams.
+     */
+    public static List<AABB> collectPartBoxes(@Nullable Object part, @Nullable Direction partSide, BlockPos pos) {
+        if (part == null || !ReflectiveBridge.isInstance(part, CLS_IPART)) {
+            return List.of();
+        }
+        Class<?> helperInterface = ReflectiveBridge.findClass(CLS_PART_COLLISION_HELPER).orElse(null);
+        if (helperInterface == null || !helperInterface.isInterface()) {
+            return List.of();
+        }
+        Optional<Method> getBoxesMethod = ReflectiveBridge.findMethod(part.getClass(), "getBoxes", helperInterface);
+        if (getBoxesMethod.isEmpty()) {
+            return List.of();
+        }
+
+        double[] bounds = {
+            Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY,
+            Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY
+        };
+        boolean[] hasAny = {false};
+
+        Object proxy = Proxy.newProxyInstance(
+            helperInterface.getClassLoader(),
+            new Class<?>[]{helperInterface},
+            (p, method, args) -> {
+                String name = method.getName();
+                if ("addBox".equals(name) && args != null && args.length == 6) {
+                    double minX = ((Number) args[0]).doubleValue();
+                    double minY = ((Number) args[1]).doubleValue();
+                    double minZ = ((Number) args[2]).doubleValue();
+                    double maxX = ((Number) args[3]).doubleValue();
+                    double maxY = ((Number) args[4]).doubleValue();
+                    double maxZ = ((Number) args[5]).doubleValue();
+                    if (maxX > minX && maxY > minY && maxZ > minZ) {
+                        AABB worldBox = rotateLocalPartBox(minX, minY, minZ, maxX, maxY, maxZ, partSide, pos);
+                        bounds[0] = Math.min(bounds[0], worldBox.minX);
+                        bounds[1] = Math.min(bounds[1], worldBox.minY);
+                        bounds[2] = Math.min(bounds[2], worldBox.minZ);
+                        bounds[3] = Math.max(bounds[3], worldBox.maxX);
+                        bounds[4] = Math.max(bounds[4], worldBox.maxY);
+                        bounds[5] = Math.max(bounds[5], worldBox.maxZ);
+                        hasAny[0] = true;
+                    }
+                    return null;
+                }
+                if ("getWorldX".equals(name)) return pos.getX();
+                if ("getWorldY".equals(name)) return pos.getY();
+                if ("getWorldZ".equals(name)) return pos.getZ();
+                if ("isBBCollision".equals(name)) return Boolean.FALSE;
+                Class<?> rt = method.getReturnType();
+                if (rt == boolean.class) return Boolean.FALSE;
+                if (rt == int.class) return 0;
+                if (rt == double.class) return 0.0D;
+                if (rt == float.class) return 0.0F;
+                return null;
+            }
+        );
+
+        ReflectiveBridge.invokeMethod(getBoxesMethod.get(), part, proxy);
+        if (!hasAny[0]) {
+            return List.of();
+        }
+        return List.of(new AABB(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]));
+    }
+
+    /**
+     * Converts an AE2 part-local pixel box ({@code 0..16}, facing {@code +Z}) into a world-space
+     * {@link AABB} oriented toward {@code partSide}.
+     */
+    public static AABB rotateLocalPartBox(
+        double minX,
+        double minY,
+        double minZ,
+        double maxX,
+        double maxY,
+        double maxZ,
+        @Nullable Direction partSide,
+        BlockPos pos
+    ) {
+        Direction side = partSide == null ? Direction.SOUTH : partSide;
+        double x1, y1, z1, x2, y2, z2;
+        switch (side) {
+            case NORTH -> {
+                x1 = 16.0D - maxX; x2 = 16.0D - minX;
+                y1 = minY;         y2 = maxY;
+                z1 = 16.0D - maxZ; z2 = 16.0D - minZ;
+            }
+            case EAST -> {
+                x1 = minZ;         x2 = maxZ;
+                y1 = minY;         y2 = maxY;
+                z1 = 16.0D - maxX; z2 = 16.0D - minX;
+            }
+            case WEST -> {
+                x1 = 16.0D - maxZ; x2 = 16.0D - minZ;
+                y1 = minY;         y2 = maxY;
+                z1 = minX;         z2 = maxX;
+            }
+            case UP -> {
+                x1 = minX;         x2 = maxX;
+                y1 = minZ;         y2 = maxZ;
+                z1 = 16.0D - maxY; z2 = 16.0D - minY;
+            }
+            case DOWN -> {
+                x1 = minX;         x2 = maxX;
+                y1 = 16.0D - maxZ; y2 = 16.0D - minZ;
+                z1 = minY;         z2 = maxY;
+            }
+            case SOUTH -> {
+                x1 = minX; x2 = maxX;
+                y1 = minY; y2 = maxY;
+                z1 = minZ; z2 = maxZ;
+            }
+            default -> {
+                x1 = minX; x2 = maxX;
+                y1 = minY; y2 = maxY;
+                z1 = minZ; z2 = maxZ;
             }
         }
-        return isConfigurableTarget(be) ? be : null;
+        return new AABB(
+            pos.getX() + x1 / 16.0D,
+            pos.getY() + y1 / 16.0D,
+            pos.getZ() + z1 / 16.0D,
+            pos.getX() + x2 / 16.0D,
+            pos.getY() + y2 / 16.0D,
+            pos.getZ() + z2 / 16.0D
+        );
+    }
+
+    public static String resolvePartDisplayName(Object part, BlockState fallbackState) {
+        Object partItem = ReflectiveBridge.invoke(part, "getPartItem").orElse(null);
+        if (partItem instanceof ItemLike itemLike) {
+            Item item = itemLike.asItem();
+            String desc = item.getDescription().getString();
+            if (!desc.isEmpty()) {
+                return desc;
+            }
+        }
+        return fallbackState.getBlock().getName().getString();
+    }
+
+    private static @Nullable Object resolveTarget(BrushContext ctx) {
+        SelectedTarget selected = resolveSelectedTarget(ctx);
+        return selected == null ? null : selected.target();
+    }
+
+    private static boolean isPlainCable(Object part) {
+        return ReflectiveBridge.isInstance(part, CLS_ICABLE_PART);
     }
 
     private static boolean supportsMemoryCardApi(Object obj) {

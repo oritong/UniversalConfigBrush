@@ -19,14 +19,24 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -50,6 +60,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
 
     private static final String CLS_MACHINE_BE = "aztech.modern_industrialization.machines.MachineBlockEntity";
     private static final String CLS_PIPE_BE = "aztech.modern_industrialization.pipes.impl.PipeBlockEntity";
+    private static final String CLS_PIPE_BLOCK = "aztech.modern_industrialization.pipes.impl.PipeBlock";
     private static final String CLS_ITEM_NODE = "aztech.modern_industrialization.pipes.item.ItemNetworkNode";
     private static final String CLS_FLUID_NODE = "aztech.modern_industrialization.pipes.fluid.FluidNetworkNode";
     private static final String CLS_UPGRADE_COMP = "aztech.modern_industrialization.machines.components.UpgradeComponent";
@@ -82,8 +93,58 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     private static final String KEY_OVERDRIVE_MODULE = "overdrive_module";
     private static final String KEY_CASING_ITEM = "casing_item";
     private static final String KEY_ACTIVE_SHAPE = "active_shape";
+    private static final String KEY_PIPE_KIND = "pipe_kind";
+    private static final String PIPE_KIND_ITEM = "item";
+    private static final String PIPE_KIND_FLUID = "fluid";
+    private static final String KEY_PIPE_HEAD = "pipe_head";
     private static final String KEY_ITEM_PIPES = "item_pipes";
     private static final String KEY_FLUID_PIPES = "fluid_pipes";
+    private static final double HIT_SURFACE_EPS_SQ = 1.0E-4D;
+    private static final double HIT_NEARBY_EPS_SQ = 0.0625D * 0.0625D;
+
+    /**
+     * Pure geometric candidate corresponding to one MI {@code PipeVoxelShape} in block-local space.
+     * Exposed package-privately for deterministic unit testing without MI on the test classpath.
+     */
+    record PipePartCandidate(
+        Object rawPartShape,
+        @Nullable Object pipeType,
+        @Nullable String pipeTypeId,
+        @Nullable Direction direction,
+        boolean opensGui,
+        List<AABB> localBoxes,
+        AABB localBounds
+    ) {
+        double boundsVolume() {
+            return localBounds.getXsize() * localBounds.getYsize() * localBounds.getZsize();
+        }
+    }
+
+    /**
+     * Resolved sub-block target inside a {@code PipeBlockEntity} following MI's own
+     * multi-pipe stacking geometry ({@code getPartShapes()} / {@code PipeBlock.getHitPart}).
+     */
+    record ResolvedPipeTarget(
+        @Nullable Object pipeType,
+        @Nullable String pipeTypeId,
+        @Nullable Object node,
+        @Nullable Object connection,
+        @Nullable Direction direction,
+        boolean opensGui,
+        boolean itemPipe,
+        boolean fluidPipe,
+        List<AABB> worldBoxes
+    ) {
+        boolean isConfigurableHead() {
+            return opensGui && direction != null && (itemPipe || fluidPipe);
+        }
+
+        @Nullable String pipeKind() {
+            if (itemPipe) return PIPE_KIND_ITEM;
+            if (fluidPipe) return PIPE_KIND_FLUID;
+            return null;
+        }
+    }
 
     private static final Set<String> MI_ECOSYSTEM_NAMESPACES = Set.of(
         "modern_industrialization",
@@ -109,6 +170,34 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         }
         return ReflectiveBridge.isInstance(be, CLS_MACHINE_BE)
             || ReflectiveBridge.isInstance(be, CLS_PIPE_BE);
+    }
+
+    @Override
+    public List<AABB> getPreviewBoxes(BrushContext ctx) {
+        BlockEntity be = ctx.blockEntity();
+        if (be == null || !ReflectiveBridge.isInstance(be, CLS_PIPE_BE)) {
+            return List.of();
+        }
+        ResolvedPipeTarget target = resolvePipeTarget(ctx, be, null);
+        if (target != null && !target.worldBoxes().isEmpty()) {
+            return target.worldBoxes();
+        }
+        return List.of();
+    }
+
+    @Override
+    public @Nullable Object previewTargetKey(BrushContext ctx) {
+        BlockEntity be = ctx.blockEntity();
+        if (be == null || !ReflectiveBridge.isInstance(be, CLS_PIPE_BE)) {
+            return null;
+        }
+        ResolvedPipeTarget target = resolvePipeTarget(ctx, be, null);
+        if (target == null) {
+            return "mi_pipe:none";
+        }
+        String typeKey = target.pipeTypeId() != null ? target.pipeTypeId() : "unknown";
+        String dirKey = target.direction() != null ? target.direction().getSerializedName() : "center";
+        return "mi_pipe:" + typeKey + ":" + dirKey + ":" + target.opensGui();
     }
 
     @Override
@@ -306,94 +395,86 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     }
 
     private Optional<BrushConfigData> capturePipe(BrushContext ctx, BlockEntity be) {
-        Object nodesObj = ReflectiveBridge.invoke(be, "getNodes").orElse(null);
-        if (!(nodesObj instanceof Set<?> nodes) || nodes.isEmpty()) {
+        ResolvedPipeTarget target = resolvePipeTarget(ctx, be, null);
+        if (target == null || !target.isConfigurableHead() || target.connection() == null) {
             return Optional.empty();
         }
+
         CompoundTag payload = new CompoundTag();
         payload.putString(KEY_KIND, KIND_PIPE);
         Map<String, String> summary = new LinkedHashMap<>();
         List<ConsumableRequirement> consumables = new ArrayList<>();
 
-        ListTag itemPipes = new ListTag();
-        ListTag fluidPipes = new ListTag();
-        for (Object node : nodes) {
-            if (ReflectiveBridge.isInstance(node, CLS_ITEM_NODE)) {
-                Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
-                if (connsObj instanceof List<?> conns) {
-                    for (Object conn : conns) {
-                        Object dirObj = ReflectiveBridge.getField(conn, "direction").orElse(null);
-                        if (!(dirObj instanceof Direction dir)) continue;
-                        if (ctx.clickedFace() != null && dir != ctx.clickedFace()) continue;
-                        CompoundTag ct = new CompoundTag();
-                        ct.putString("dir", dir.getSerializedName());
-                        Object typeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
-                        if (typeObj instanceof Enum<?> e) ct.putString("type", e.name());
-                        ct.putBoolean("whitelist", ReflectiveBridge.asBoolean(ReflectiveBridge.getField(conn, "whitelist").orElse(true), true));
-                        ct.putInt("insert_priority", ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "insertPriority").orElse(0), 0));
-                        ct.putInt("extract_priority", ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "extractPriority").orElse(-10), -10));
-                        Object stacksObj = ReflectiveBridge.getField(conn, "stacks").orElse(null);
-                        if (stacksObj instanceof ItemStack[] arr) {
-                            ListTag filterList = new ListTag();
-                            for (int i = 0; i < arr.length; i++) {
-                                ItemStack ghost = ReflectiveBridge.stripToGhost(arr[i]);
-                                CompoundTag ft = new CompoundTag();
-                                ft.putInt("slot", i);
-                                if (!ghost.isEmpty()) {
-                                    ft.put("item", ghost.save(ctx.level().registryAccess()));
-                                }
-                                filterList.add(ft);
-                            }
-                            ct.put("filters", filterList);
-                        }
-                        Object upgObj = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null);
-                        if (upgObj instanceof ItemStack upg && !upg.isEmpty()) {
-                            ResourceLocation upgId = ReflectiveBridge.itemId(upg);
-                            if (upgId != null) {
-                                ct.putString("upgrade_item", upgId.toString());
-                                ct.putInt("upgrade_count", upg.getCount());
-                                consumables.add(new ConsumableRequirement(
-                                    UpgradeSyncHelper.encodeSlotKey(SLOT_PIPE_UPGRADE_PREFIX, upgId),
-                                    upgId, false, upg.getCount(), null, true
-                                ));
-                            }
-                        }
-                        itemPipes.add(ct);
+        Object conn = target.connection();
+        CompoundTag headTag = new CompoundTag();
+        if (target.direction() != null) {
+            headTag.putString("dir", target.direction().getSerializedName());
+        }
+        Object typeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
+        if (typeObj instanceof Enum<?> e) {
+            headTag.putString("type", e.name());
+            summary.put("mode", e.name().toLowerCase(Locale.ROOT));
+        }
+
+        if (target.itemPipe()) {
+            payload.putString(KEY_PIPE_KIND, PIPE_KIND_ITEM);
+            boolean whitelist = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(conn, "whitelist").orElse(true), true);
+            int insertPriority = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "insertPriority").orElse(0), 0);
+            int extractPriority = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "extractPriority").orElse(-10), -10);
+            headTag.putBoolean("whitelist", whitelist);
+            headTag.putInt("insert_priority", insertPriority);
+            headTag.putInt("extract_priority", extractPriority);
+            summary.put("filter_mode", whitelist ? "whitelist" : "blacklist");
+            summary.put("priority", insertPriority + "/" + extractPriority);
+
+            Object stacksObj = ReflectiveBridge.getField(conn, "stacks").orElse(null);
+            if (stacksObj instanceof ItemStack[] arr) {
+                ListTag filterList = new ListTag();
+                int configuredFilters = 0;
+                for (int i = 0; i < arr.length; i++) {
+                    ItemStack ghost = ReflectiveBridge.stripToGhost(arr[i]);
+                    CompoundTag ft = new CompoundTag();
+                    ft.putInt("slot", i);
+                    if (!ghost.isEmpty()) {
+                        ft.put("item", ghost.save(ctx.level().registryAccess()));
+                        configuredFilters++;
                     }
+                    filterList.add(ft);
                 }
-            } else if (ReflectiveBridge.isInstance(node, CLS_FLUID_NODE)) {
-                Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
-                if (connsObj instanceof List<?> conns) {
-                    for (Object conn : conns) {
-                        Object dirObj = ReflectiveBridge.getField(conn, "direction").orElse(null);
-                        if (!(dirObj instanceof Direction dir)) continue;
-                        if (ctx.clickedFace() != null && dir != ctx.clickedFace()) continue;
-                        CompoundTag ct = new CompoundTag();
-                        ct.putString("dir", dir.getSerializedName());
-                        Object typeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
-                        if (typeObj instanceof Enum<?> e) ct.putString("type", e.name());
-                        ct.putInt("priority", ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "priority").orElse(0), 0));
-                        fluidPipes.add(ct);
-                    }
+                headTag.put("filters", filterList);
+                if (configuredFilters > 0) {
+                    summary.put("filters", String.valueOf(configuredFilters));
                 }
             }
-        }
-        if (!itemPipes.isEmpty()) {
-            payload.put(KEY_ITEM_PIPES, itemPipes);
-            summary.put("item_pipe_faces", String.valueOf(itemPipes.size()));
-        }
-        if (!fluidPipes.isEmpty()) {
-            payload.put(KEY_FLUID_PIPES, fluidPipes);
-            summary.put("fluid_pipe_faces", String.valueOf(fluidPipes.size()));
-        }
-        if (itemPipes.isEmpty() && fluidPipes.isEmpty()) {
+            Object upgObj = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null);
+            if (upgObj instanceof ItemStack upg && !upg.isEmpty()) {
+                ResourceLocation upgId = ReflectiveBridge.itemId(upg);
+                if (upgId != null) {
+                    headTag.putString("upgrade_item", upgId.toString());
+                    headTag.putInt("upgrade_count", upg.getCount());
+                    consumables.add(new ConsumableRequirement(
+                        UpgradeSyncHelper.encodeSlotKey(SLOT_PIPE_UPGRADE_PREFIX, upgId),
+                        upgId, false, upg.getCount(), null, true
+                    ));
+                    summary.put("upgrades", upg.getCount() + "x " + upgId.getPath());
+                }
+            }
+        } else if (target.fluidPipe()) {
+            payload.putString(KEY_PIPE_KIND, PIPE_KIND_FLUID);
+            int priority = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "priority").orElse(0), 0);
+            headTag.putInt("priority", priority);
+            summary.put("priority", String.valueOf(priority));
+        } else {
             return Optional.empty();
         }
+
+        payload.put(KEY_PIPE_HEAD, headTag);
+        String displayLabel = resolvePipeDisplayName(ctx, target);
         return Optional.of(new BrushConfigData(
             BrushConfigData.CURRENT_SCHEMA_VERSION,
             ID,
             ctx.blockId(),
-            ctx.state().getBlock().getName().getString(),
+            displayLabel,
             payload,
             consumables,
             summary
@@ -507,23 +588,125 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
 
     private ConfigDiff previewPipe(BrushContext ctx, CompoundTag payload, ApplyOptions options) {
         BlockEntity be = ctx.blockEntity();
-        Object nodesObj = be != null ? ReflectiveBridge.invoke(be, "getNodes").orElse(null) : null;
-        if (!(nodesObj instanceof Set<?> nodes)) {
-            return ConfigDiff.incompatible("MI pipe nodes unavailable");
+        if (be == null) {
+            return ConfigDiff.incompatible("MI pipe unavailable");
         }
-        boolean hasItemNode = nodes.stream().anyMatch(n -> ReflectiveBridge.isInstance(n, CLS_ITEM_NODE));
-        boolean hasFluidNode = nodes.stream().anyMatch(n -> ReflectiveBridge.isInstance(n, CLS_FLUID_NODE));
-        List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
-        if (hasItemNode && payload.contains(KEY_ITEM_PIPES, Tag.TAG_LIST)) {
-            changes.add(new ConfigDiff.DiffEntry("item_pipe_config", "current", "blueprint"));
+        String wantPipeKind = extractPayloadPipeKind(payload);
+        CompoundTag wantHead = extractPayloadPipeHead(payload, wantPipeKind);
+        if (wantPipeKind == null || wantHead == null) {
+            return ConfigDiff.incompatible("Invalid MI pipe blueprint");
         }
-        if (hasFluidNode && payload.contains(KEY_FLUID_PIPES, Tag.TAG_LIST)) {
-            changes.add(new ConfigDiff.DiffEntry("fluid_pipe_config", "current", "blueprint"));
+
+        ResolvedPipeTarget target = resolvePipeTarget(ctx, be, wantPipeKind);
+        if (target == null || !target.isConfigurableHead()) {
+            return ConfigDiff.incompatible("Aim at an MI pipe connection head");
         }
-        if (changes.isEmpty()) {
+        if (!wantPipeKind.equals(target.pipeKind())) {
             return ConfigDiff.incompatible("MI pipe type mismatch");
         }
-        return ConfigDiff.compatible(changes, "MI pipe configuration ready");
+
+        Object conn = target.connection();
+        if (conn == null) {
+            // Client-side fallback when MI only syncs PartShapes geometry and not full connection internals.
+            if (ctx.level().isClientSide()) {
+                return ConfigDiff.compatible(
+                    List.of(new ConfigDiff.DiffEntry(
+                        PIPE_KIND_ITEM.equals(wantPipeKind) ? "item_pipe_head" : "fluid_pipe_head",
+                        "current",
+                        "blueprint"
+                    )),
+                    "MI pipe head ready"
+                );
+            }
+            return ConfigDiff.incompatible("MI pipe connection unavailable");
+        }
+
+        List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
+
+        String wantType = wantHead.getString("type");
+        if (!wantType.isEmpty()) {
+            Object curTypeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
+            String curType = curTypeObj instanceof Enum<?> e ? e.name() : "";
+            if (!wantType.equals(curType)) {
+                changes.add(new ConfigDiff.DiffEntry("pipe_mode", curType.isEmpty() ? "none" : curType, wantType));
+            }
+        }
+
+        if (PIPE_KIND_ITEM.equals(wantPipeKind)) {
+            boolean curWhitelist = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(conn, "whitelist").orElse(true), true);
+            boolean wantWhitelist = wantHead.getBoolean("whitelist");
+            if (curWhitelist != wantWhitelist) {
+                changes.add(new ConfigDiff.DiffEntry(
+                    "filter_mode",
+                    curWhitelist ? "whitelist" : "blacklist",
+                    wantWhitelist ? "whitelist" : "blacklist"
+                ));
+            }
+
+            int curInsPri = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "insertPriority").orElse(0), 0);
+            int wantInsPri = wantHead.getInt("insert_priority");
+            if (curInsPri != wantInsPri) {
+                changes.add(new ConfigDiff.DiffEntry("insert_priority", String.valueOf(curInsPri), String.valueOf(wantInsPri)));
+            }
+
+            int curExtPri = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "extractPriority").orElse(-10), -10);
+            int wantExtPri = wantHead.getInt("extract_priority");
+            if (curExtPri != wantExtPri) {
+                changes.add(new ConfigDiff.DiffEntry("extract_priority", String.valueOf(curExtPri), String.valueOf(wantExtPri)));
+            }
+
+            if (wantHead.contains("filters", Tag.TAG_LIST) && ReflectiveBridge.getField(conn, "stacks").orElse(null) instanceof ItemStack[] arr) {
+                int filterDiffs = countFilterDifferences(ctx, arr, wantHead.getList("filters", Tag.TAG_COMPOUND));
+                if (filterDiffs > 0) {
+                    changes.add(new ConfigDiff.DiffEntry("filters", "current", filterDiffs + " slots"));
+                }
+            }
+
+            if (options.applyConsumables()) {
+                ResourceLocation wantUpgId = wantHead.contains("upgrade_item")
+                    ? ResourceLocation.tryParse(wantHead.getString("upgrade_item"))
+                    : null;
+                int wantUpgCount = wantHead.getInt("upgrade_count");
+                ItemStack curUpg = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s
+                    ? s
+                    : ItemStack.EMPTY;
+                Map<ResourceLocation, Integer> curMap = new LinkedHashMap<>();
+                ResourceLocation curUpgId = ReflectiveBridge.itemId(curUpg);
+                if (curUpgId != null && !curUpg.isEmpty()) {
+                    curMap.put(curUpgId, curUpg.getCount());
+                }
+                Map<ResourceLocation, Integer> wantMap = new LinkedHashMap<>();
+                if (wantUpgId != null && wantUpgCount > 0) {
+                    wantMap.put(wantUpgId, wantUpgCount);
+                }
+                UpgradeSyncHelper.appendDiffAndMissing(
+                    SLOT_PIPE_UPGRADE_PREFIX,
+                    "pipe_upgrade",
+                    wantMap,
+                    curMap,
+                    true,
+                    preview,
+                    changes,
+                    missing
+                );
+            }
+        } else if (PIPE_KIND_FLUID.equals(wantPipeKind)) {
+            int curPri = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "priority").orElse(0), 0);
+            int wantPri = wantHead.getInt("priority");
+            if (curPri != wantPri) {
+                changes.add(new ConfigDiff.DiffEntry("priority", String.valueOf(curPri), String.valueOf(wantPri)));
+            }
+        }
+
+        if (changes.isEmpty() && missing.isEmpty()) {
+            return ConfigDiff.noChange("MI pipe head already matches");
+        }
+        if (!missing.isEmpty()) {
+            return ConfigDiff.partial(changes, missing, "Missing MI pipe upgrades");
+        }
+        return ConfigDiff.compatible(changes, "MI pipe head ready (" + changes.size() + " changes)");
     }
 
     @Override
@@ -775,110 +958,120 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         ApplyOptions options,
         IConsumableProvider consumables
     ) {
-        Object nodesObj = ReflectiveBridge.invoke(be, "getNodes").orElse(null);
-        if (!(nodesObj instanceof Set<?> nodes)) {
-            return ApplyResult.incompatible("MI pipe nodes unavailable");
+        String wantPipeKind = extractPayloadPipeKind(payload);
+        CompoundTag wantHead = extractPayloadPipeHead(payload, wantPipeKind);
+        if (wantPipeKind == null || wantHead == null) {
+            return ApplyResult.incompatible("Invalid MI pipe blueprint");
         }
+
+        ResolvedPipeTarget target = resolvePipeTarget(ctx, be, wantPipeKind);
+        if (target == null || !target.isConfigurableHead() || target.connection() == null) {
+            return ApplyResult.incompatible("Aim at an MI pipe connection head");
+        }
+        if (!wantPipeKind.equals(target.pipeKind())) {
+            return ApplyResult.incompatible("MI pipe type mismatch");
+        }
+
+        Object conn = target.connection();
         boolean modified = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
-        for (Object node : nodes) {
-            if (ReflectiveBridge.isInstance(node, CLS_ITEM_NODE) && payload.contains(KEY_ITEM_PIPES, Tag.TAG_LIST)) {
-                Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
-                if (connsObj instanceof List<?> conns) {
-                    ListTag list = payload.getList(KEY_ITEM_PIPES, Tag.TAG_COMPOUND);
-                    for (int i = 0; i < list.size(); i++) {
-                        CompoundTag ct = list.getCompound(i);
-                        Direction wantDir = ctx.clickedFace() != null ? ctx.clickedFace() : ReflectiveBridge.parseDirection(ct.getString("dir"));
-                        if (wantDir == null) continue;
-                        for (Object conn : conns) {
-                            if (ReflectiveBridge.getField(conn, "direction").orElse(null) != wantDir) continue;
-                            setPipeEndpoint(conn, ct.getString("type"));
-                            ReflectiveBridge.setField(conn, "whitelist", ct.getBoolean("whitelist"));
-                            ReflectiveBridge.setField(conn, "insertPriority", ct.getInt("insert_priority"));
-                            ReflectiveBridge.setField(conn, "extractPriority", ct.getInt("extract_priority"));
-                            if (ct.contains("filters", Tag.TAG_LIST) && ReflectiveBridge.getField(conn, "stacks").orElse(null) instanceof ItemStack[] arr) {
-                                ListTag fList = ct.getList("filters", Tag.TAG_COMPOUND);
-                                for (int s = 0; s < fList.size(); s++) {
-                                    CompoundTag ft = fList.getCompound(s);
-                                    int idx = ft.getInt("slot");
-                                    if (idx < 0 || idx >= arr.length) continue;
-                                    arr[idx] = ft.contains("item", Tag.TAG_COMPOUND)
-                                        ? ReflectiveBridge.stripToGhost(ItemStack.parseOptional(ctx.level().registryAccess(), ft.getCompound("item")))
-                                        : ItemStack.EMPTY;
-                                }
-                                ReflectiveBridge.invoke(conn, "refreshStacksCache");
-                            }
-                            if (options.applyConsumables() && !options.dryRun() && ct.contains("upgrade_item")) {
-                                ResourceLocation wantId = ResourceLocation.tryParse(ct.getString("upgrade_item"));
-                                int wantCount = ct.getInt("upgrade_count");
-                                ItemStack curUpg = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
-                                Map<ResourceLocation, Integer> curMap = new LinkedHashMap<>();
-                                ResourceLocation curId = ReflectiveBridge.itemId(curUpg);
-                                if (curId != null && !curUpg.isEmpty()) curMap.put(curId, curUpg.getCount());
-                                Map<ResourceLocation, Integer> wantMap = new LinkedHashMap<>();
-                                if (wantId != null && wantCount > 0) wantMap.put(wantId, wantCount);
-                                UpgradeSyncHelper.syncUpgrades(
-                                    SLOT_PIPE_UPGRADE_PREFIX, wantMap, curMap, consumables,
-                                    (id, stack) -> {
-                                        ItemStack existing = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
-                                        if (existing.isEmpty()) {
-                                            ReflectiveBridge.setField(conn, "upgradeStack", stack.copy());
-                                            return stack.getCount();
-                                        }
-                                        if (ItemStack.isSameItemSameComponents(existing, stack)) {
-                                            int add = Math.min(stack.getCount(), existing.getMaxStackSize() - existing.getCount());
-                                            existing.grow(add);
-                                            return add;
-                                        }
-                                        return 0;
-                                    },
-                                    (id, max) -> {
-                                        ItemStack existing = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
-                                        if (existing.isEmpty() || !id.equals(ReflectiveBridge.itemId(existing))) return ItemStack.EMPTY;
-                                        int take = Math.min(max, existing.getCount());
-                                        ItemStack removed = existing.copyWithCount(take);
-                                        if (take >= existing.getCount()) {
-                                            ReflectiveBridge.setField(conn, "upgradeStack", ItemStack.EMPTY);
-                                        } else {
-                                            existing.shrink(take);
-                                        }
-                                        return removed;
-                                    },
-                                    missing
-                                );
-                            }
-                            modified = true;
-                        }
-                    }
-                }
-            } else if (ReflectiveBridge.isInstance(node, CLS_FLUID_NODE) && payload.contains(KEY_FLUID_PIPES, Tag.TAG_LIST)) {
-                Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
-                if (connsObj instanceof List<?> conns) {
-                    ListTag list = payload.getList(KEY_FLUID_PIPES, Tag.TAG_COMPOUND);
-                    for (int i = 0; i < list.size(); i++) {
-                        CompoundTag ct = list.getCompound(i);
-                        Direction wantDir = ctx.clickedFace() != null ? ctx.clickedFace() : ReflectiveBridge.parseDirection(ct.getString("dir"));
-                        if (wantDir == null) continue;
-                        for (Object conn : conns) {
-                            if (ReflectiveBridge.getField(conn, "direction").orElse(null) != wantDir) continue;
-                            setPipeEndpoint(conn, ct.getString("type"));
-                            ReflectiveBridge.setField(conn, "priority", ct.getInt("priority"));
-                            modified = true;
-                        }
-                    }
-                }
+        String wantType = wantHead.getString("type");
+        if (!wantType.isEmpty()) {
+            Object curTypeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
+            String curType = curTypeObj instanceof Enum<?> e ? e.name() : "";
+            if (!wantType.equals(curType) && setPipeEndpoint(conn, wantType)) {
+                modified = true;
             }
         }
+
+        if (PIPE_KIND_ITEM.equals(wantPipeKind)) {
+            boolean curWhitelist = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(conn, "whitelist").orElse(true), true);
+            boolean wantWhitelist = wantHead.getBoolean("whitelist");
+            if (curWhitelist != wantWhitelist && ReflectiveBridge.setField(conn, "whitelist", wantWhitelist)) {
+                modified = true;
+            }
+
+            int curInsPri = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "insertPriority").orElse(0), 0);
+            int wantInsPri = wantHead.getInt("insert_priority");
+            if (curInsPri != wantInsPri && ReflectiveBridge.setField(conn, "insertPriority", wantInsPri)) {
+                modified = true;
+            }
+
+            int curExtPri = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "extractPriority").orElse(-10), -10);
+            int wantExtPri = wantHead.getInt("extract_priority");
+            if (curExtPri != wantExtPri && ReflectiveBridge.setField(conn, "extractPriority", wantExtPri)) {
+                modified = true;
+            }
+
+            if (wantHead.contains("filters", Tag.TAG_LIST) && ReflectiveBridge.getField(conn, "stacks").orElse(null) instanceof ItemStack[] arr) {
+                ListTag fList = wantHead.getList("filters", Tag.TAG_COMPOUND);
+                boolean filtersChanged = false;
+                for (int s = 0; s < fList.size(); s++) {
+                    CompoundTag ft = fList.getCompound(s);
+                    int idx = ft.getInt("slot");
+                    if (idx < 0 || idx >= arr.length) continue;
+                    ItemStack wantGhost = ft.contains("item", Tag.TAG_COMPOUND)
+                        ? ReflectiveBridge.stripToGhost(ItemStack.parseOptional(ctx.level().registryAccess(), ft.getCompound("item")))
+                        : ItemStack.EMPTY;
+                    ItemStack curGhost = ReflectiveBridge.stripToGhost(arr[idx]);
+                    if (!sameGhostStack(curGhost, wantGhost)) {
+                        arr[idx] = wantGhost;
+                        filtersChanged = true;
+                    }
+                }
+                if (filtersChanged) {
+                    ReflectiveBridge.invoke(conn, "refreshStacksCache");
+                    modified = true;
+                }
+            }
+
+            if (options.applyConsumables() && !options.dryRun()) {
+                ResourceLocation wantId = wantHead.contains("upgrade_item")
+                    ? ResourceLocation.tryParse(wantHead.getString("upgrade_item"))
+                    : null;
+                int wantCount = wantHead.getInt("upgrade_count");
+                ItemStack curUpg = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s
+                    ? s
+                    : ItemStack.EMPTY;
+                Map<ResourceLocation, Integer> curMap = new LinkedHashMap<>();
+                ResourceLocation curId = ReflectiveBridge.itemId(curUpg);
+                if (curId != null && !curUpg.isEmpty()) {
+                    curMap.put(curId, curUpg.getCount());
+                }
+                Map<ResourceLocation, Integer> wantMap = new LinkedHashMap<>();
+                if (wantId != null && wantCount > 0) {
+                    wantMap.put(wantId, wantCount);
+                }
+                if (UpgradeSyncHelper.syncUpgrades(
+                    SLOT_PIPE_UPGRADE_PREFIX,
+                    wantMap,
+                    curMap,
+                    consumables,
+                    (id, stack) -> insertPipeUpgrade(conn, stack),
+                    (id, max) -> extractPipeUpgrade(conn, id, max),
+                    missing
+                )) {
+                    modified = true;
+                }
+            }
+        } else if (PIPE_KIND_FLUID.equals(wantPipeKind)) {
+            int curPri = ReflectiveBridge.asInt(ReflectiveBridge.getField(conn, "priority").orElse(0), 0);
+            int wantPri = wantHead.getInt("priority");
+            if (curPri != wantPri && ReflectiveBridge.setField(conn, "priority", wantPri)) {
+                modified = true;
+            }
+        }
+
         if (!modified && missing.isEmpty()) {
-            return ApplyResult.noChange("MI pipe configuration unchanged");
+            return ApplyResult.noChange("MI pipe head unchanged");
         }
         ReflectiveBridge.invoke(be, "sync");
         markDirtyAndSync(ctx);
         if (!missing.isEmpty()) {
-            return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied MI pipe config (missing upgrades)");
+            return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied MI pipe head config (missing upgrades)");
         }
-        return ApplyResult.success(previous, consumables.recordedDeltas(), "Applied MI pipe configuration");
+        return ApplyResult.success(previous, consumables.recordedDeltas(), "Applied MI pipe head configuration");
     }
 
     @Override
@@ -909,36 +1102,14 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
                 markDirtyAndSync(ctx);
             }
         } else if (ReflectiveBridge.isInstance(be, CLS_PIPE_BE)) {
-            Object nodesObj = ReflectiveBridge.invoke(be, "getNodes").orElse(null);
-            if (nodesObj instanceof Set<?> nodes) {
-                for (Object node : nodes) {
-                    if (!ReflectiveBridge.isInstance(node, CLS_ITEM_NODE)) continue;
-                    Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
-                    if (!(connsObj instanceof List<?> conns)) continue;
-                    for (Object conn : conns) {
-                        if (ctx.clickedFace() != null && ReflectiveBridge.getField(conn, "direction").orElse(null) != ctx.clickedFace()) {
-                            continue;
-                        }
-                        out.addAll(UpgradeSyncHelper.extractForUndo(
-                            SLOT_PIPE_UPGRADE_PREFIX,
-                            deltas,
-                            (id, max) -> {
-                                ItemStack existing = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
-                                if (existing.isEmpty() || !id.equals(ReflectiveBridge.itemId(existing))) {
-                                    return ItemStack.EMPTY;
-                                }
-                                int take = Math.min(max, existing.getCount());
-                                ItemStack removed = existing.copyWithCount(take);
-                                if (take >= existing.getCount()) {
-                                    ReflectiveBridge.setField(conn, "upgradeStack", ItemStack.EMPTY);
-                                } else {
-                                    existing.shrink(take);
-                                }
-                                return removed;
-                            }
-                        ));
-                    }
-                }
+            ResolvedPipeTarget target = resolvePipeTarget(ctx, be, PIPE_KIND_ITEM);
+            if (target != null && target.itemPipe() && target.connection() != null) {
+                Object conn = target.connection();
+                out.addAll(UpgradeSyncHelper.extractForUndo(
+                    SLOT_PIPE_UPGRADE_PREFIX,
+                    deltas,
+                    (id, max) -> extractPipeUpgrade(conn, id, max)
+                ));
             }
             if (!out.isEmpty()) {
                 ReflectiveBridge.invoke(be, "sync");
@@ -1017,10 +1188,499 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         return stack instanceof ItemStack s ? s.copy() : ItemStack.EMPTY;
     }
 
-    private static void setPipeEndpoint(Object conn, String typeName) {
+    private static boolean setPipeEndpoint(Object conn, String typeName) {
         Class<?> cls = ReflectiveBridge.findClass(CLS_PIPE_ENDPOINT).orElse(null);
-        if (cls == null) return;
-        ReflectiveBridge.findEnumConstant(cls, typeName).ifPresent(e -> ReflectiveBridge.setField(conn, "type", e));
+        if (cls == null) return false;
+        Optional<?> enumVal = ReflectiveBridge.findEnumConstant(cls, typeName);
+        if (enumVal.isEmpty()) return false;
+        return ReflectiveBridge.setField(conn, "type", enumVal.get());
+    }
+
+    private static int insertPipeUpgrade(Object conn, ItemStack stack) {
+        ItemStack existing = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s
+            ? s
+            : ItemStack.EMPTY;
+        if (existing.isEmpty()) {
+            ReflectiveBridge.setField(conn, "upgradeStack", stack.copy());
+            return stack.getCount();
+        }
+        if (ItemStack.isSameItemSameComponents(existing, stack)) {
+            int add = Math.min(stack.getCount(), existing.getMaxStackSize() - existing.getCount());
+            if (add > 0) {
+                existing.grow(add);
+            }
+            return add;
+        }
+        return 0;
+    }
+
+    private static ItemStack extractPipeUpgrade(Object conn, ResourceLocation id, int max) {
+        ItemStack existing = ReflectiveBridge.getField(conn, "upgradeStack").orElse(null) instanceof ItemStack s
+            ? s
+            : ItemStack.EMPTY;
+        if (existing.isEmpty() || !id.equals(ReflectiveBridge.itemId(existing)) || max <= 0) {
+            return ItemStack.EMPTY;
+        }
+        int take = Math.min(max, existing.getCount());
+        ItemStack removed = existing.copyWithCount(take);
+        if (take >= existing.getCount()) {
+            ReflectiveBridge.setField(conn, "upgradeStack", ItemStack.EMPTY);
+        } else {
+            existing.shrink(take);
+        }
+        return removed;
+    }
+
+    private static boolean sameGhostStack(ItemStack a, ItemStack b) {
+        if (a.isEmpty() && b.isEmpty()) {
+            return true;
+        }
+        if (a.isEmpty() || b.isEmpty()) {
+            return false;
+        }
+        return ItemStack.isSameItemSameComponents(a, b);
+    }
+
+    private static int countFilterDifferences(BrushContext ctx, ItemStack[] currentArr, ListTag wantFilters) {
+        int diffs = 0;
+        for (int s = 0; s < wantFilters.size(); s++) {
+            CompoundTag ft = wantFilters.getCompound(s);
+            int idx = ft.getInt("slot");
+            if (idx < 0 || idx >= currentArr.length) continue;
+            ItemStack wantGhost = ft.contains("item", Tag.TAG_COMPOUND)
+                ? ReflectiveBridge.stripToGhost(ItemStack.parseOptional(ctx.level().registryAccess(), ft.getCompound("item")))
+                : ItemStack.EMPTY;
+            ItemStack curGhost = ReflectiveBridge.stripToGhost(currentArr[idx]);
+            if (!sameGhostStack(curGhost, wantGhost)) {
+                diffs++;
+            }
+        }
+        return diffs;
+    }
+
+    /**
+     * Extracts the pipe kind ({@code "item"} or {@code "fluid"}) from either the new single-head
+     * payload format or legacy list-based payloads saved by earlier versions of the brush.
+     */
+    static @Nullable String extractPayloadPipeKind(CompoundTag payload) {
+        if (payload == null) {
+            return null;
+        }
+        if (payload.contains(KEY_PIPE_KIND, Tag.TAG_STRING)) {
+            String kind = payload.getString(KEY_PIPE_KIND);
+            if (PIPE_KIND_ITEM.equals(kind) || PIPE_KIND_FLUID.equals(kind)) {
+                return kind;
+            }
+        }
+        if (payload.contains(KEY_ITEM_PIPES, Tag.TAG_LIST) && !payload.getList(KEY_ITEM_PIPES, Tag.TAG_COMPOUND).isEmpty()) {
+            return PIPE_KIND_ITEM;
+        }
+        if (payload.contains(KEY_FLUID_PIPES, Tag.TAG_LIST) && !payload.getList(KEY_FLUID_PIPES, Tag.TAG_COMPOUND).isEmpty()) {
+            return PIPE_KIND_FLUID;
+        }
+        return null;
+    }
+
+    static @Nullable CompoundTag extractPayloadPipeHead(CompoundTag payload, @Nullable String pipeKind) {
+        if (payload == null || pipeKind == null) {
+            return null;
+        }
+        if (payload.contains(KEY_PIPE_HEAD, Tag.TAG_COMPOUND)) {
+            return payload.getCompound(KEY_PIPE_HEAD);
+        }
+        if (PIPE_KIND_ITEM.equals(pipeKind) && payload.contains(KEY_ITEM_PIPES, Tag.TAG_LIST)) {
+            ListTag list = payload.getList(KEY_ITEM_PIPES, Tag.TAG_COMPOUND);
+            return list.isEmpty() ? null : list.getCompound(0);
+        }
+        if (PIPE_KIND_FLUID.equals(pipeKind) && payload.contains(KEY_FLUID_PIPES, Tag.TAG_LIST)) {
+            ListTag list = payload.getList(KEY_FLUID_PIPES, Tag.TAG_COMPOUND);
+            return list.isEmpty() ? null : list.getCompound(0);
+        }
+        return null;
+    }
+
+    private static String resolvePipeDisplayName(BrushContext ctx, ResolvedPipeTarget target) {
+        if (target.pipeTypeId() != null) {
+            ResourceLocation id = ResourceLocation.tryParse(target.pipeTypeId());
+            if (id != null && BuiltInRegistries.ITEM.containsKey(id)) {
+                Item item = BuiltInRegistries.ITEM.get(id);
+                if (item != null) {
+                    String name = item.getDescription().getString();
+                    if (name != null && !name.isEmpty()) {
+                        return name;
+                    }
+                }
+            }
+        }
+        return ctx.state().getBlock().getName().getString();
+    }
+
+    /**
+     * Resolves the exact pipe segment or connection head inside an MI {@code PipeBlockEntity}
+     * according to MI's own stacked-pipe geometry ({@code PipeBlock.getHitPart} / {@code getPartShapes}).
+     */
+    private static @Nullable ResolvedPipeTarget resolvePipeTarget(
+        BrushContext ctx,
+        BlockEntity be,
+        @Nullable String fallbackPipeKind
+    ) {
+        BlockPos pos = ctx.pos();
+        Vec3 hitLocation = ctx.hitLocation();
+
+        // 1. Try MI's native PipeBlock.getHitPart when we have an exact hitLocation.
+        if (hitLocation != null) {
+            Object hitPart = invokeNativeGetHitPart(ctx);
+            if (hitPart != null) {
+                PipePartCandidate candidate = toPipePartCandidate(hitPart);
+                if (candidate != null) {
+                    return buildResolvedPipeTarget(be, pos, candidate);
+                }
+            }
+        }
+
+        // 2. Inspect PipeBlockEntity.getPartShapes() directly (handles up to 3 stacked pipes).
+        List<PipePartCandidate> candidates = readPartShapeCandidates(be);
+        if (!candidates.isEmpty()) {
+            if (hitLocation != null) {
+                Vec3 localHit = hitLocation.subtract(pos.getX(), pos.getY(), pos.getZ());
+                PipePartCandidate best = selectBestPartShape(candidates, localHit, ctx.clickedFace());
+                if (best != null) {
+                    return buildResolvedPipeTarget(be, pos, best);
+                }
+            } else {
+                // Box-select / legacy undo without hitLocation: match clickedFace + optional desired pipe kind.
+                PipePartCandidate best = selectCandidateWithoutHitLocation(be, candidates, ctx.clickedFace(), fallbackPipeKind);
+                if (best != null) {
+                    return buildResolvedPipeTarget(be, pos, best);
+                }
+            }
+        }
+
+        // 3. Last-resort fallback if getPartShapes() is unavailable in an exotic MI build.
+        return resolvePipeTargetFallbackFromNodes(be, ctx.clickedFace(), fallbackPipeKind);
+    }
+
+    private static @Nullable Object invokeNativeGetHitPart(BrushContext ctx) {
+        Vec3 hitLocation = ctx.hitLocation();
+        if (hitLocation == null) {
+            return null;
+        }
+        Direction face = ctx.clickedFace() != null ? ctx.clickedFace() : Direction.UP;
+        BlockHitResult hitResult = new BlockHitResult(hitLocation, face, ctx.pos(), false);
+        Optional<Object> hit = ReflectiveBridge.invokeStatic(
+            CLS_PIPE_BLOCK,
+            "getHitPart",
+            new Class<?>[]{Level.class, BlockPos.class, BlockHitResult.class},
+            ctx.level(),
+            ctx.pos(),
+            hitResult
+        );
+        if (hit.isPresent()) {
+            return hit.get();
+        }
+        return ReflectiveBridge.invokeStatic(
+            CLS_PIPE_BLOCK,
+            "getHitPart",
+            new Class<?>[]{BlockGetter.class, BlockPos.class, BlockHitResult.class},
+            ctx.level(),
+            ctx.pos(),
+            hitResult
+        ).orElse(null);
+    }
+
+    private static List<PipePartCandidate> readPartShapeCandidates(BlockEntity be) {
+        Object shapesObj = ReflectiveBridge.invoke(be, "getPartShapes").orElse(null);
+        if (!(shapesObj instanceof Collection<?> shapes) || shapes.isEmpty()) {
+            return List.of();
+        }
+        List<PipePartCandidate> out = new ArrayList<>(shapes.size());
+        for (Object partShape : shapes) {
+            PipePartCandidate candidate = toPipePartCandidate(partShape);
+            if (candidate != null) {
+                out.add(candidate);
+            }
+        }
+        return out;
+    }
+
+    private static @Nullable PipePartCandidate toPipePartCandidate(Object partShape) {
+        if (partShape == null) {
+            return null;
+        }
+        Object shapeObj = ReflectiveBridge.getField(partShape, "shape").orElse(null);
+        if (!(shapeObj instanceof VoxelShape voxelShape) || voxelShape.isEmpty()) {
+            return null;
+        }
+        List<AABB> boxes = voxelShape.toAabbs();
+        if (boxes.isEmpty()) {
+            return null;
+        }
+        AABB bounds = voxelShape.bounds();
+        Object pipeType = ReflectiveBridge.getField(partShape, "type").orElse(null);
+        String pipeTypeId = resolvePipeTypeId(pipeType);
+        Object dirObj = ReflectiveBridge.getField(partShape, "direction").orElse(null);
+        Direction dir = dirObj instanceof Direction d ? d : null;
+        boolean opensGui = ReflectiveBridge.asBoolean(ReflectiveBridge.getField(partShape, "opensGui").orElse(false), false);
+        return new PipePartCandidate(partShape, pipeType, pipeTypeId, dir, opensGui, boxes, bounds);
+    }
+
+    private static @Nullable String resolvePipeTypeId(@Nullable Object pipeType) {
+        if (pipeType == null) {
+            return null;
+        }
+        Object idObj = ReflectiveBridge.invoke(pipeType, "getIdentifier").orElse(null);
+        if (idObj == null) {
+            idObj = ReflectiveBridge.getField(pipeType, "identifier").orElse(null);
+        }
+        if (idObj instanceof ResourceLocation rl) {
+            return rl.toString();
+        }
+        return idObj != null ? idObj.toString() : pipeType.toString();
+    }
+
+    private static ResolvedPipeTarget buildResolvedPipeTarget(BlockEntity be, BlockPos pos, PipePartCandidate candidate) {
+        Object node = findNodeForPipeType(be, candidate.pipeType());
+        boolean isItem = node != null
+            ? ReflectiveBridge.isInstance(node, CLS_ITEM_NODE)
+            : isItemPipeTypeId(candidate.pipeTypeId());
+        boolean isFluid = node != null
+            ? ReflectiveBridge.isInstance(node, CLS_FLUID_NODE)
+            : isFluidPipeTypeId(candidate.pipeTypeId());
+        Object conn = (node != null && candidate.direction() != null && (isItem || isFluid))
+            ? findConnectionForDirection(node, candidate.direction())
+            : null;
+        List<AABB> worldBoxes = List.of(candidate.localBounds().move(pos));
+        return new ResolvedPipeTarget(
+            candidate.pipeType(),
+            candidate.pipeTypeId(),
+            node,
+            conn,
+            candidate.direction(),
+            candidate.opensGui(),
+            isItem,
+            isFluid,
+            worldBoxes
+        );
+    }
+
+    private static boolean isItemPipeTypeId(@Nullable String typeId) {
+        return typeId != null && typeId.toLowerCase(Locale.ROOT).contains("item_pipe");
+    }
+
+    private static boolean isFluidPipeTypeId(@Nullable String typeId) {
+        return typeId != null && typeId.toLowerCase(Locale.ROOT).contains("fluid_pipe");
+    }
+
+    private static @Nullable Object findNodeForPipeType(BlockEntity be, @Nullable Object pipeType) {
+        if (pipeType == null) {
+            return null;
+        }
+        Object mapObj = ReflectiveBridge.getField(be, "connections").orElse(null);
+        if (mapObj instanceof Map<?, ?> map) {
+            Object found = map.get(pipeType);
+            if (found != null) {
+                return found;
+            }
+        }
+        Optional<Object> direct = ReflectiveBridge.invokeAny(be, "getNode", pipeType);
+        if (direct.isPresent()) {
+            return direct.get();
+        }
+        Object nodesObj = ReflectiveBridge.invoke(be, "getNodes").orElse(null);
+        if (nodesObj instanceof Collection<?> nodes) {
+            for (Object node : nodes) {
+                Object nodeType = ReflectiveBridge.invoke(node, "getType").orElse(null);
+                if (nodeType == null) {
+                    nodeType = ReflectiveBridge.getField(node, "type").orElse(null);
+                }
+                if (Objects.equals(pipeType, nodeType)) {
+                    return node;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static @Nullable Object findConnectionForDirection(Object node, Direction direction) {
+        Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
+        if (!(connsObj instanceof List<?> conns)) {
+            return null;
+        }
+        for (Object conn : conns) {
+            if (ReflectiveBridge.getField(conn, "direction").orElse(null) == direction) {
+                return conn;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Selects the exact {@link PipePartCandidate} aimed at by {@code localHit} in block-local space.
+     * When {@code localHit} lies on the seam between a pipe arm and a connection head, prefers
+     * the configurable connection head ({@code opensGui == true}) and smaller tight bounding volume.
+     */
+    static @Nullable PipePartCandidate selectBestPartShape(
+        List<PipePartCandidate> candidates,
+        Vec3 localHit,
+        @Nullable Direction clickedFace
+    ) {
+        if (candidates == null || candidates.isEmpty() || localHit == null) {
+            return null;
+        }
+        PipePartCandidate bestSurface = null;
+        double bestSurfaceDistSq = Double.MAX_VALUE;
+
+        PipePartCandidate bestNearby = null;
+        double bestNearbyDistSq = Double.MAX_VALUE;
+
+        PipePartCandidate bestAny = null;
+        double bestAnyDistSq = Double.MAX_VALUE;
+
+        for (PipePartCandidate c : candidates) {
+            double distSq = minDistanceSqToBoxes(localHit, c.localBoxes());
+            if (distSq <= HIT_SURFACE_EPS_SQ) {
+                if (isBetterHitCandidate(c, distSq, bestSurface, bestSurfaceDistSq, clickedFace)) {
+                    bestSurface = c;
+                    bestSurfaceDistSq = distSq;
+                }
+            }
+            if (distSq <= HIT_NEARBY_EPS_SQ) {
+                if (isBetterHitCandidate(c, distSq, bestNearby, bestNearbyDistSq, clickedFace)) {
+                    bestNearby = c;
+                    bestNearbyDistSq = distSq;
+                }
+            }
+            if (distSq < bestAnyDistSq) {
+                bestAny = c;
+                bestAnyDistSq = distSq;
+            }
+        }
+        if (bestSurface != null) {
+            return bestSurface;
+        }
+        if (bestNearby != null) {
+            return bestNearby;
+        }
+        return bestAny;
+    }
+
+    private static boolean isBetterHitCandidate(
+        PipePartCandidate candidate,
+        double candidateDistSq,
+        @Nullable PipePartCandidate currentBest,
+        double currentBestDistSq,
+        @Nullable Direction clickedFace
+    ) {
+        if (currentBest == null) {
+            return true;
+        }
+        // Prefer configurable connection heads on shared seams between pipe arm and connection plate.
+        if (candidate.opensGui() != currentBest.opensGui()) {
+            return candidate.opensGui();
+        }
+        if (Math.abs(candidateDistSq - currentBestDistSq) > 1.0E-6D) {
+            return candidateDistSq < currentBestDistSq;
+        }
+        boolean candFaceMatch = clickedFace != null && candidate.direction() == clickedFace;
+        boolean bestFaceMatch = clickedFace != null && currentBest.direction() == clickedFace;
+        if (candFaceMatch != bestFaceMatch) {
+            return candFaceMatch;
+        }
+        return candidate.boundsVolume() < currentBest.boundsVolume();
+    }
+
+    static double minDistanceSqToBoxes(Vec3 point, List<AABB> boxes) {
+        double minDistSq = Double.MAX_VALUE;
+        for (AABB box : boxes) {
+            double dx = point.x < box.minX ? box.minX - point.x : (point.x > box.maxX ? point.x - box.maxX : 0.0D);
+            double dy = point.y < box.minY ? box.minY - point.y : (point.y > box.maxY ? point.y - box.maxY : 0.0D);
+            double dz = point.z < box.minZ ? box.minZ - point.z : (point.z > box.maxZ ? point.z - box.maxZ : 0.0D);
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq < minDistSq) {
+                minDistSq = distSq;
+            }
+        }
+        return minDistSq;
+    }
+
+    private static @Nullable PipePartCandidate selectCandidateWithoutHitLocation(
+        BlockEntity be,
+        List<PipePartCandidate> candidates,
+        @Nullable Direction clickedFace,
+        @Nullable String desiredPipeKind
+    ) {
+        PipePartCandidate fallbackAnyHead = null;
+        for (PipePartCandidate c : candidates) {
+            if (!c.opensGui() || c.direction() == null) {
+                continue;
+            }
+            if (clickedFace != null && c.direction() != clickedFace) {
+                continue;
+            }
+            if (desiredPipeKind != null) {
+                Object node = findNodeForPipeType(be, c.pipeType());
+                boolean isItem = node != null ? ReflectiveBridge.isInstance(node, CLS_ITEM_NODE) : isItemPipeTypeId(c.pipeTypeId());
+                boolean isFluid = node != null ? ReflectiveBridge.isInstance(node, CLS_FLUID_NODE) : isFluidPipeTypeId(c.pipeTypeId());
+                if (PIPE_KIND_ITEM.equals(desiredPipeKind) && isItem) {
+                    return c;
+                }
+                if (PIPE_KIND_FLUID.equals(desiredPipeKind) && isFluid) {
+                    return c;
+                }
+            } else if (fallbackAnyHead == null) {
+                fallbackAnyHead = c;
+            }
+        }
+        return fallbackAnyHead;
+    }
+
+    private static @Nullable ResolvedPipeTarget resolvePipeTargetFallbackFromNodes(
+        BlockEntity be,
+        @Nullable Direction clickedFace,
+        @Nullable String desiredPipeKind
+    ) {
+        Object nodesObj = ReflectiveBridge.invoke(be, "getNodes").orElse(null);
+        if (!(nodesObj instanceof Collection<?> nodes) || nodes.isEmpty()) {
+            return null;
+        }
+        for (Object node : nodes) {
+            boolean isItem = ReflectiveBridge.isInstance(node, CLS_ITEM_NODE);
+            boolean isFluid = ReflectiveBridge.isInstance(node, CLS_FLUID_NODE);
+            if (!isItem && !isFluid) {
+                continue;
+            }
+            if (PIPE_KIND_ITEM.equals(desiredPipeKind) && !isItem) {
+                continue;
+            }
+            if (PIPE_KIND_FLUID.equals(desiredPipeKind) && !isFluid) {
+                continue;
+            }
+            Object connsObj = ReflectiveBridge.getField(node, "connections").orElse(null);
+            if (!(connsObj instanceof List<?> conns)) {
+                continue;
+            }
+            for (Object conn : conns) {
+                Object dirObj = ReflectiveBridge.getField(conn, "direction").orElse(null);
+                if (!(dirObj instanceof Direction dir)) {
+                    continue;
+                }
+                if (clickedFace != null && dir != clickedFace) {
+                    continue;
+                }
+                return new ResolvedPipeTarget(
+                    null,
+                    isItem ? "modern_industrialization:item_pipe" : "modern_industrialization:fluid_pipe",
+                    node,
+                    conn,
+                    dir,
+                    true,
+                    isItem,
+                    isFluid,
+                    List.of()
+                );
+            }
+        }
+        return null;
     }
 
     private static boolean previewSingleUpgrade(

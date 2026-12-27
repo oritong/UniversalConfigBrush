@@ -7,6 +7,8 @@ import net.minecraft.core.Direction;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -25,11 +27,15 @@ public record C2SDragPaintPacket(
     public static final ResourceLocation TYPE_ID = ConfigBrushMod.id("c2s_drag_paint");
     public static final int MAX_TARGETS_PER_PACKET = 32;
 
-    public record Target(BlockPos pos, Direction face) {
+    public record Target(BlockPos pos, Direction face, @Nullable Vec3 hitLocation) {
         public Target {
             Objects.requireNonNull(pos, "pos must not be null");
             Objects.requireNonNull(face, "face must not be null");
             pos = pos.immutable();
+        }
+
+        public Target(BlockPos pos, Direction face) {
+            this(pos, face, null);
         }
     }
 
@@ -57,6 +63,13 @@ public record C2SDragPaintPacket(
         for (Target target : targets) {
             buf.writeBlockPos(target.pos());
             buf.writeEnum(target.face());
+            Vec3 hit = target.hitLocation();
+            buf.writeBoolean(hit != null);
+            if (hit != null) {
+                buf.writeDouble(hit.x);
+                buf.writeDouble(hit.y);
+                buf.writeDouble(hit.z);
+            }
         }
         buf.writeBoolean(finishStroke);
     }
@@ -69,7 +82,10 @@ public record C2SDragPaintPacket(
         for (int i = 0; i < count; i++) {
             BlockPos pos = buf.readBlockPos().immutable();
             Direction face = buf.readEnum(Direction.class);
-            targets.add(new Target(pos, face));
+            Vec3 hit = buf.readBoolean()
+                ? new Vec3(buf.readDouble(), buf.readDouble(), buf.readDouble())
+                : null;
+            targets.add(new Target(pos, face, hit));
         }
         boolean finishStroke = buf.readBoolean();
         return new C2SDragPaintPacket(strokeId, hand, targets, finishStroke);

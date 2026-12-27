@@ -3,6 +3,7 @@ package com.oritong.configbrush.core.item;
 import com.oritong.chocomocha_core.api.client.TooltipBuilder;
 import com.oritong.configbrush.api.BrushConfigData;
 import com.oritong.configbrush.api.BrushMode;
+import com.oritong.configbrush.compat.modded.ae2.Ae2P2pMemoryCardBridge;
 import com.oritong.configbrush.core.component.BrushComponents;
 import com.oritong.configbrush.core.component.BrushStorageComponent;
 import com.oritong.configbrush.core.interaction.BrushInteractionService;
@@ -18,6 +19,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.TooltipFlag;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
 import java.util.Map;
@@ -52,11 +54,26 @@ public class UniversalConfigBrushItem extends Item {
             return InteractionResult.PASS;
         }
         InteractionHand hand = context.getHand();
+        Vec3 hitLocation = context.getClickLocation();
+
+        // AE2 P2P (including addon Multi-P2P, Pattern P2P, etc.) executes native Memory Card behavior.
+        if (level.isClientSide) {
+            if (Ae2P2pMemoryCardBridge.isAimingAtP2p(
+                level, context.getClickedPos(), context.getClickedFace(), hitLocation
+            )) {
+                return InteractionResult.SUCCESS;
+            }
+        } else if (player instanceof ServerPlayer serverPlayer) {
+            InteractionResult p2pResult = Ae2P2pMemoryCardBridge.tryHandleP2pInteraction(serverPlayer, hand, context);
+            if (p2pResult != null) {
+                return p2pResult;
+            }
+        }
 
         if (player.isShiftKeyDown()) {
             if (!level.isClientSide && player instanceof ServerPlayer serverPlayer) {
                 BrushInteractionService.get().captureBlock(
-                    serverPlayer, hand, context.getClickedPos(), context.getClickedFace()
+                    serverPlayer, hand, context.getClickedPos(), context.getClickedFace(), hitLocation
                 );
             }
             return InteractionResult.sidedSuccess(level.isClientSide);
@@ -67,7 +84,7 @@ public class UniversalConfigBrushItem extends Item {
         if (mode == BrushMode.DRAG_PAINT) {
             if (!storage.hasActiveConfig() && !level.isClientSide && player instanceof ServerPlayer serverPlayer) {
                 BrushInteractionService.get().applySingle(
-                    serverPlayer, hand, context.getClickedPos(), context.getClickedFace()
+                    serverPlayer, hand, context.getClickedPos(), context.getClickedFace(), hitLocation
                 );
             }
             return InteractionResult.sidedSuccess(level.isClientSide);
@@ -80,7 +97,7 @@ public class UniversalConfigBrushItem extends Item {
                 );
             } else {
                 BrushInteractionService.get().applySingle(
-                    serverPlayer, hand, context.getClickedPos(), context.getClickedFace()
+                    serverPlayer, hand, context.getClickedPos(), context.getClickedFace(), hitLocation
                 );
             }
         }

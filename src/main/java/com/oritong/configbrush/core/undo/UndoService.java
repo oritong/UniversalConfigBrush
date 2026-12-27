@@ -286,7 +286,9 @@ public final class UndoService {
             if (adapterOpt.isEmpty()) {
                 return false;
             }
-            BrushContext ctx = BrushContext.of(level, snapshot.pos(), player, null);
+            BrushContext ctx = BrushContext.of(
+                level, snapshot.pos(), player, snapshot.clickedFace(), snapshot.hitLocation()
+            );
             return adapterOpt.get().restoreFromUndo(ctx, snapshot.previousConfig(), snapshot.itemDeltas(), refundConsumer);
         }
     }

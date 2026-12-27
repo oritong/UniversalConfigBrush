@@ -421,7 +421,11 @@ class ModdedCompatRegressionTest {
 
         for (Path file : javaFiles) {
             String src = Files.readString(file);
-            assertFalse(src.contains(".useOn("), "Adapter must never simulate config card item useOn: " + file.getFileName());
+            // Ae2P2pMemoryCardBridge intentionally delegates P2P tunnel linking to ae2:memory_card's native interaction.
+            boolean isP2pMemoryCardBridge = file.getFileName().toString().equals("Ae2P2pMemoryCardBridge.java");
+            if (!isP2pMemoryCardBridge) {
+                assertFalse(src.contains(".useOn("), "Adapter must never simulate config card item useOn: " + file.getFileName());
+            }
             assertFalse(src.contains("displayClientMessage"), "Adapter must not emit mod chat spam: " + file.getFileName());
             assertFalse(src.contains("sendSystemMessage"), "Adapter must not emit mod chat spam: " + file.getFileName());
         }

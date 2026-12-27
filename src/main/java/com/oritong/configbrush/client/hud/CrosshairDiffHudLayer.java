@@ -71,7 +71,7 @@ public final class CrosshairDiffHudLayer {
         BrushConfigData activeConfig = activeConfigOpt.get();
         BlockPos hitPos = blockHit.getBlockPos();
         ConfigDiff diff = ClientPreviewCache.getHoveredDiff(
-            mc.level, mc.player, hitPos, blockHit.getDirection(), storage, activeConfig
+            mc.level, mc.player, hitPos, blockHit.getDirection(), blockHit.getLocation(), storage, activeConfig
         );
 
         ClientPreviewCache.BoxPreviewSnapshot boxPreview = null;

@@ -5,6 +5,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
@@ -34,6 +35,22 @@ public interface IConfigAdapter {
      * Zero-side-effect, low-overhead check safe for client crosshair preview.
      */
     boolean supports(BrushContext ctx);
+
+    /**
+     * Optional world-space bounding boxes for sub-block targets (such as AE2 cable bus parts).
+     * Returning an empty list falls back to the full 1x1x1 block bounding box.
+     */
+    default List<AABB> getPreviewBoxes(BrushContext ctx) {
+        return List.of();
+    }
+
+    /**
+     * Optional cache key distinguishing sub-block targets within the same {@code BlockPos}
+     * (e.g. different sides of a multipart cable bus). Defaults to {@link BrushContext#clickedFace()}.
+     */
+    default @Nullable Object previewTargetKey(BrushContext ctx) {
+        return ctx.clickedFace();
+    }
 
     /**
      * Checks whether {@code data} captured by this adapter can be applied to {@code targetCtx}.

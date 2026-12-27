@@ -22,14 +22,16 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Renders 3D world previews (hovered block compatibility outline, 3D box-select volume &
+ * Renders 3D world previews (hovered block/part compatibility outline, 3D box-select volume &
  * per-block compatible outlines) and 12-tick fading action flash highlights.
  */
 public final class WorldPreviewRenderer {
@@ -37,7 +39,13 @@ public final class WorldPreviewRenderer {
     private static final double BLOCK_INFLATE = 0.004D;
     private static final double BOX_INFLATE = 0.012D;
 
-    private record ActiveHighlight(BlockPos pos, CompatibilityStatus status, long startTick, int durationTicks) {
+    private record ActiveHighlight(
+        BlockPos pos,
+        CompatibilityStatus status,
+        long startTick,
+        int durationTicks,
+        @Nullable AABB customBox
+    ) {
     }
 
     private static final List<ActiveHighlight> ACTIVE_HIGHLIGHTS = new ArrayList<>();
@@ -50,8 +58,10 @@ public final class WorldPreviewRenderer {
             return;
         }
         for (S2CBrushFeedbackPacket.HighlightEntry entry : entries) {
-            // Refresh existing entry at same pos so repeated strokes pulse cleanly.
-            ACTIVE_HIGHLIGHTS.removeIf(existing -> existing.pos().equals(entry.pos()));
+            // Refresh existing entry at same pos & custom box so repeated strokes pulse cleanly.
+            ACTIVE_HIGHLIGHTS.removeIf(existing ->
+                existing.pos().equals(entry.pos()) && Objects.equals(existing.customBox(), entry.customBox())
+            );
             if (ACTIVE_HIGHLIGHTS.size() >= MAX_ACTIVE_HIGHLIGHTS) {
                 ACTIVE_HIGHLIGHTS.remove(0);
             }
@@ -59,7 +69,8 @@ public final class WorldPreviewRenderer {
                 entry.pos(),
                 entry.status(),
                 currentTick,
-                entry.durationTicks()
+                entry.durationTicks(),
+                entry.customBox()
             ));
         }
     }
@@ -116,7 +127,8 @@ public final class WorldPreviewRenderer {
             }
             float t = 1.0F - Mth.clamp(age / (float) highlight.durationTicks(), 0.0F, 1.0F);
             float ease = t * t;
-            AABB box = new AABB(highlight.pos()).inflate(BLOCK_INFLATE + 0.004D * (1.0F - t));
+            AABB baseBox = highlight.customBox() != null ? highlight.customBox() : new AABB(highlight.pos());
+            AABB box = baseBox.inflate(BLOCK_INFLATE + 0.004D * (1.0F - t));
             int rgb = highlight.status().rgb();
             fills.add(new BoxDraw(box, rgb, 0.30F * ease));
             outlines.add(new BoxDraw(box, rgb, 0.95F * ease));
@@ -163,15 +175,26 @@ public final class WorldPreviewRenderer {
                 }
             } else if (blockHit != null) {
                 BlockPos targetPos = blockHit.getBlockPos();
-                ConfigDiff diff = ClientPreviewCache.getHoveredDiff(
-                    mc.level, mc.player, targetPos, blockHit.getDirection(), storage, activeConfig
+                ClientPreviewCache.HoveredPreview hovered = ClientPreviewCache.getHoveredPreview(
+                    mc.level, mc.player, targetPos, blockHit.getDirection(), blockHit.getLocation(), storage, activeConfig
                 );
-                AABB blockBox = new AABB(targetPos).inflate(BLOCK_INFLATE);
+                ConfigDiff diff = hovered.diff();
                 int rgb = diff.status().rgb();
                 float fillAlpha = diff.status() == CompatibilityStatus.INCOMPATIBLE ? 0.08F : 0.14F;
                 float lineAlpha = diff.status() == CompatibilityStatus.INCOMPATIBLE ? 0.72F : 0.92F;
-                fills.add(new BoxDraw(blockBox, rgb, fillAlpha));
-                outlines.add(new BoxDraw(blockBox, rgb, lineAlpha));
+
+                List<AABB> boxes = hovered.previewBoxes();
+                if (!boxes.isEmpty()) {
+                    for (AABB partBox : boxes) {
+                        AABB inflated = partBox.inflate(BLOCK_INFLATE);
+                        fills.add(new BoxDraw(inflated, rgb, fillAlpha));
+                        outlines.add(new BoxDraw(inflated, rgb, lineAlpha));
+                    }
+                } else {
+                    AABB blockBox = new AABB(targetPos).inflate(BLOCK_INFLATE);
+                    fills.add(new BoxDraw(blockBox, rgb, fillAlpha));
+                    outlines.add(new BoxDraw(blockBox, rgb, lineAlpha));
+                }
             }
         }
 

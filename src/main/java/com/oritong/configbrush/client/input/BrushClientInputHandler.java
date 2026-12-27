@@ -3,6 +3,7 @@ package com.oritong.configbrush.client.input;
 import com.oritong.configbrush.api.BrushItemAccess;
 import com.oritong.configbrush.api.BrushMode;
 import com.oritong.configbrush.client.radial.RadialMenuController;
+import com.oritong.configbrush.compat.modded.ae2.Ae2P2pMemoryCardBridge;
 import com.oritong.configbrush.core.component.BrushComponents;
 import com.oritong.configbrush.core.component.BrushStorageComponent;
 import com.oritong.configbrush.network.BrushNetwork;
@@ -12,6 +13,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.InputEvent;
 import org.lwjgl.glfw.GLFW;
@@ -160,8 +163,17 @@ public final class BrushClientInputHandler {
             return;
         }
 
-        // Drag Paint mode: start stroke immediately on right-click and suppress vanilla block GUI opening
+        // Drag Paint mode: start stroke immediately on right-click and suppress vanilla block GUI opening,
+        // except when aiming at an AE2 P2P tunnel (which uses native single-click Memory Card behavior).
         if (event.isUseItem() && !isShiftHeld(mc)) {
+            if (mc.level != null
+                && mc.hitResult instanceof BlockHitResult bhr
+                && bhr.getType() == HitResult.Type.BLOCK
+                && Ae2P2pMemoryCardBridge.isAimingAtP2p(
+                    mc.level, bhr.getBlockPos(), bhr.getDirection(), bhr.getLocation()
+                )) {
+                return;
+            }
             ItemStack brushStack = mc.player.getItemInHand(hand);
             BrushStorageComponent storage = BrushComponents.get(brushStack);
             if (storage.mode() == BrushMode.DRAG_PAINT && storage.hasActiveConfig()) {

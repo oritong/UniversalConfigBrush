@@ -1,22 +1,30 @@
 package com.oritong.configbrush.client.input;
 
+import com.oritong.configbrush.api.BrushContext;
 import com.oritong.configbrush.api.BrushItemAccess;
 import com.oritong.configbrush.api.BrushMode;
+import com.oritong.configbrush.api.IConfigAdapter;
 import com.oritong.configbrush.client.radial.RadialMenuController;
+import com.oritong.configbrush.compat.modded.ae2.Ae2P2pMemoryCardBridge;
 import com.oritong.configbrush.core.component.BrushComponents;
 import com.oritong.configbrush.core.component.BrushStorageComponent;
+import com.oritong.configbrush.api.ConfigAdapterRegistry;
 import com.oritong.configbrush.network.BrushNetwork;
 import com.oritong.configbrush.network.C2SDragPaintPacket;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -26,10 +34,13 @@ import java.util.Set;
 public final class DragPaintClientController {
     private static final int FLUSH_INTERVAL_TICKS = 2;
 
+    private record VisitedTarget(BlockPos pos, @Nullable Object subTargetKey) {
+    }
+
     private static boolean active = false;
     private static long strokeId = 0L;
     private static InteractionHand activeHand = InteractionHand.MAIN_HAND;
-    private static final Set<BlockPos> visitedPositions = new HashSet<>();
+    private static final Set<VisitedTarget> visitedTargets = new HashSet<>();
     private static final List<C2SDragPaintPacket.Target> pendingTargets = new ArrayList<>();
     private static int ticksSinceFlush = 0;
 
@@ -105,17 +116,45 @@ public final class DragPaintClientController {
         active = true;
         strokeId = System.nanoTime();
         activeHand = hand;
-        visitedPositions.clear();
+        visitedTargets.clear();
         pendingTargets.clear();
         ticksSinceFlush = 0;
     }
 
     private static void sampleCrosshairTarget(Minecraft mc) {
-        if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
+        if (mc.level != null && mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
             BlockPos pos = bhr.getBlockPos().immutable();
-            if (visitedPositions.add(pos)) {
-                pendingTargets.add(new C2SDragPaintPacket.Target(pos, bhr.getDirection()));
+            Direction face = bhr.getDirection();
+            Vec3 hitLocation = bhr.getLocation();
+
+            if (Ae2P2pMemoryCardBridge.isAimingAtP2p(mc.level, pos, face, hitLocation)) {
+                return;
             }
+            Object subTargetKey = resolveSubTargetKey(mc, pos, face, hitLocation);
+            if (visitedTargets.add(new VisitedTarget(pos, subTargetKey))) {
+                pendingTargets.add(new C2SDragPaintPacket.Target(pos, face, hitLocation));
+            }
+        }
+    }
+
+    private static @Nullable Object resolveSubTargetKey(
+        Minecraft mc,
+        BlockPos pos,
+        Direction face,
+        Vec3 hitLocation
+    ) {
+        if (mc.level == null) {
+            return null;
+        }
+        BrushContext ctx = BrushContext.of(mc.level, pos, mc.player, face, hitLocation);
+        Optional<IConfigAdapter> adapterOpt = ConfigAdapterRegistry.get().findAdapter(ctx, id -> false);
+        if (adapterOpt.isEmpty()) {
+            return null;
+        }
+        try {
+            return adapterOpt.get().previewTargetKey(ctx);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -148,7 +187,7 @@ public final class DragPaintClientController {
         }
         active = false;
         strokeId = 0L;
-        visitedPositions.clear();
+        visitedTargets.clear();
         pendingTargets.clear();
         ticksSinceFlush = 0;
     }

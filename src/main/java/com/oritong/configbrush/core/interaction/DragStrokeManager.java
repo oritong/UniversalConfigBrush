@@ -6,6 +6,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -22,11 +23,17 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class DragStrokeManager {
     private static final DragStrokeManager INSTANCE = new DragStrokeManager();
 
+    public record ProcessedTarget(BlockPos pos, @Nullable Object subTargetKey) {
+        public ProcessedTarget {
+            pos = pos.immutable();
+        }
+    }
+
     public static final class ActiveStroke {
         public final long strokeId;
         public final InteractionHand hand;
         public final List<UndoSnapshot> snapshots = new ArrayList<>();
-        public final Set<BlockPos> processed = new HashSet<>();
+        public final Set<ProcessedTarget> processed = new HashSet<>();
         public int comboCount = 0;
         public long lastBatchGameTime = Long.MIN_VALUE;
 

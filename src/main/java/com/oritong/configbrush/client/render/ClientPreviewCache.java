@@ -6,6 +6,7 @@ import com.oritong.configbrush.api.BrushContext;
 import com.oritong.configbrush.api.CompatibilityStatus;
 import com.oritong.configbrush.api.ConfigAdapterRegistry;
 import com.oritong.configbrush.api.ConfigDiff;
+import com.oritong.configbrush.api.IConfigAdapter;
 import com.oritong.configbrush.core.component.BrushStorageComponent;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -14,11 +15,14 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Client-side 3-tick cache for zero-side-effect {@link ConfigDiff} crosshair previews and
@@ -29,6 +33,12 @@ public final class ClientPreviewCache {
     public static final int CACHE_TTL_TICKS = 3;
     public static final int MAX_PREVIEW_SIDE = 16;
     public static final int MAX_PREVIEW_VOLUME = 512;
+
+    public record HoveredPreview(ConfigDiff diff, List<AABB> previewBoxes) {
+        public HoveredPreview {
+            previewBoxes = previewBoxes == null ? List.of() : List.copyOf(previewBoxes);
+        }
+    }
 
     public record BoxBlockEntry(BlockPos pos, CompatibilityStatus status) {
     }
@@ -56,11 +66,12 @@ public final class ClientPreviewCache {
     private static @Nullable BlockPos singlePos;
     private static @Nullable BlockState singleState;
     private static @Nullable Direction singleFace;
+    private static @Nullable Object singleTargetKey;
     private static int singleConfigHash;
     private static boolean singleApplyConsumables;
     private static boolean singleRelativeFacing;
     private static boolean singleCreative;
-    private static @Nullable ConfigDiff singleDiff;
+    private static @Nullable HoveredPreview singlePreview;
 
     // Box-select preview cache
     private static long boxCachedTick = Long.MIN_VALUE;
@@ -78,7 +89,7 @@ public final class ClientPreviewCache {
 
     public static void invalidate() {
         singleCachedTick = Long.MIN_VALUE;
-        singleDiff = null;
+        singlePreview = null;
         boxCachedTick = Long.MIN_VALUE;
         boxSnapshot = null;
     }
@@ -91,6 +102,30 @@ public final class ClientPreviewCache {
         BrushStorageComponent storage,
         BrushConfigData config
     ) {
+        return getHoveredPreview(level, player, pos, clickedFace, null, storage, config).diff();
+    }
+
+    public static ConfigDiff getHoveredDiff(
+        Level level,
+        Player player,
+        BlockPos pos,
+        Direction clickedFace,
+        @Nullable Vec3 hitLocation,
+        BrushStorageComponent storage,
+        BrushConfigData config
+    ) {
+        return getHoveredPreview(level, player, pos, clickedFace, hitLocation, storage, config).diff();
+    }
+
+    public static HoveredPreview getHoveredPreview(
+        Level level,
+        Player player,
+        BlockPos pos,
+        Direction clickedFace,
+        @Nullable Vec3 hitLocation,
+        BrushStorageComponent storage,
+        BrushConfigData config
+    ) {
         long now = level.getGameTime();
         BlockState state = level.getBlockState(pos);
         int configHash = computeConfigHash(config);
@@ -98,31 +133,47 @@ public final class ClientPreviewCache {
         boolean relativeFacing = storage.relativeFacing();
         boolean creative = player.getAbilities().instabuild;
 
-        if (singleDiff != null
+        BrushContext baseCtx = new BrushContext(
+            level,
+            pos.immutable(),
+            state,
+            level.getBlockEntity(pos),
+            player,
+            clickedFace,
+            extractSourceFacing(config),
+            hitLocation
+        );
+        Optional<IConfigAdapter> sourceAdapterOpt = ConfigAdapterRegistry.get().getById(config.adapterId());
+        Object targetKey = resolveTargetKey(sourceAdapterOpt.orElse(null), baseCtx, clickedFace);
+
+        if (singlePreview != null
             && now >= singleCachedTick
             && (now - singleCachedTick) < CACHE_TTL_TICKS
             && pos.equals(singlePos)
             && state == singleState
             && clickedFace == singleFace
+            && Objects.equals(targetKey, singleTargetKey)
             && configHash == singleConfigHash
             && applyConsumables == singleApplyConsumables
             && relativeFacing == singleRelativeFacing
             && creative == singleCreative) {
-            return singleDiff;
+            return singlePreview;
         }
 
-        ConfigDiff computed = evaluateDiff(
-            level, pos, state, player, clickedFace, config, applyConsumables, relativeFacing, creative
-        );
+        ConfigDiff diff = evaluateDiff(baseCtx, config, applyConsumables, relativeFacing, creative);
+        List<AABB> previewBoxes = resolvePreviewBoxes(sourceAdapterOpt.orElse(null), baseCtx);
+        HoveredPreview computed = new HoveredPreview(diff, previewBoxes);
+
         singleCachedTick = now;
         singlePos = pos.immutable();
         singleState = state;
         singleFace = clickedFace;
+        singleTargetKey = targetKey;
         singleConfigHash = configHash;
         singleApplyConsumables = applyConsumables;
         singleRelativeFacing = relativeFacing;
         singleCreative = creative;
-        singleDiff = computed;
+        singlePreview = computed;
         return computed;
     }
 
@@ -211,9 +262,17 @@ public final class ClientPreviewCache {
                 continue;
             }
             BlockPos immutable = cursor.immutable();
-            ConfigDiff diff = evaluateDiff(
-                level, immutable, state, player, clickedFace, config, applyConsumables, relativeFacing, creative
+            BrushContext baseCtx = new BrushContext(
+                level,
+                immutable,
+                state,
+                level.getBlockEntity(immutable),
+                player,
+                clickedFace,
+                extractSourceFacing(config),
+                null
             );
+            ConfigDiff diff = evaluateDiff(baseCtx, config, applyConsumables, relativeFacing, creative);
             switch (diff.status()) {
                 case COMPATIBLE -> {
                     compatibleCount++;
@@ -242,32 +301,56 @@ public final class ClientPreviewCache {
     }
 
     private static ConfigDiff evaluateDiff(
-        Level level,
-        BlockPos pos,
-        BlockState state,
-        Player player,
-        Direction clickedFace,
+        BrushContext baseCtx,
         BrushConfigData config,
         boolean applyConsumables,
         boolean relativeFacing,
         boolean creative
     ) {
-        if (state.isAir()) {
+        if (baseCtx.state().isAir()) {
             return ConfigDiff.incompatible("");
         }
-
-        BrushContext baseCtx = new BrushContext(
-            level,
-            pos.immutable(),
-            state,
-            level.getBlockEntity(pos),
-            player,
-            clickedFace,
-            extractSourceFacing(config)
-        );
-
-        ApplyOptions options = ApplyOptions.preview(applyConsumables, relativeFacing, creative, clickedFace);
+        ApplyOptions options = ApplyOptions.preview(applyConsumables, relativeFacing, creative, baseCtx.clickedFace());
         return ConfigAdapterRegistry.get().dispatchPreviewDiff(baseCtx, config, options, id -> false);
+    }
+
+    private static @Nullable Object resolveTargetKey(
+        @Nullable IConfigAdapter sourceAdapter,
+        BrushContext ctx,
+        Direction fallbackFace
+    ) {
+        if (sourceAdapter != null) {
+            try {
+                return sourceAdapter.previewTargetKey(ctx);
+            } catch (Throwable ignored) {
+                return fallbackFace;
+            }
+        }
+        return fallbackFace;
+    }
+
+    private static List<AABB> resolvePreviewBoxes(@Nullable IConfigAdapter sourceAdapter, BrushContext ctx) {
+        IConfigAdapter adapter = sourceAdapter;
+        if (adapter == null || !safeSupports(adapter, ctx)) {
+            adapter = ConfigAdapterRegistry.get().findAdapter(ctx, id -> false).orElse(null);
+        }
+        if (adapter == null) {
+            return List.of();
+        }
+        try {
+            List<AABB> boxes = adapter.getPreviewBoxes(ctx);
+            return boxes == null ? List.of() : boxes;
+        } catch (Throwable ignored) {
+            return List.of();
+        }
+    }
+
+    private static boolean safeSupports(IConfigAdapter adapter, BrushContext ctx) {
+        try {
+            return adapter.supports(ctx);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static @Nullable Direction extractSourceFacing(BrushConfigData data) {

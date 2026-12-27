@@ -32,6 +32,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
@@ -53,6 +55,16 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
     }
 
     public void captureBlock(ServerPlayer player, InteractionHand hand, BlockPos pos, Direction face) {
+        captureBlock(player, hand, pos, face, null);
+    }
+
+    public void captureBlock(
+        ServerPlayer player,
+        InteractionHand hand,
+        BlockPos pos,
+        Direction face,
+        @Nullable Vec3 hitLocation
+    ) {
         ItemStack stack = player.getItemInHand(hand);
         if (!BrushItemAccess.isBrush(stack)) {
             return;
@@ -66,7 +78,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
             return;
         }
 
-        BrushContext ctx = BrushContext.of(level, pos, player, face);
+        BrushContext ctx = BrushContext.of(level, pos, player, face, hitLocation);
         Optional<IConfigAdapter> adapterOpt = ConfigAdapterRegistry.get()
             .findAdapter(ctx, ConfigBrushServerConfig::isAdapterDisabled);
         if (adapterOpt.isEmpty()) {
@@ -77,9 +89,10 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
             return;
         }
 
+        IConfigAdapter adapter = adapterOpt.get();
         Optional<BrushConfigData> capturedOpt;
         try {
-            capturedOpt = adapterOpt.get().capture(ctx);
+            capturedOpt = adapter.capture(ctx);
         } catch (Throwable ignored) {
             capturedOpt = Optional.empty();
         }
@@ -97,9 +110,10 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
             .withActiveConfig(Optional.of(captured))
             .withBoxAnchorPos(Optional.empty()));
 
+        AABB customBox = resolveFirstPreviewBox(adapter, ctx);
         String label = formatLabel(captured);
         sendFeedback(player, S2CBrushFeedbackPacket.singleBlock(
-            BrushSoundCue.CAPTURE, 0, pos, CompatibilityStatus.COMPATIBLE,
+            BrushSoundCue.CAPTURE, 0, pos, CompatibilityStatus.COMPATIBLE, customBox,
             "message.config_brush.captured", label
         ));
     }
@@ -127,6 +141,16 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
     }
 
     public void applySingle(ServerPlayer player, InteractionHand hand, BlockPos pos, Direction face) {
+        applySingle(player, hand, pos, face, null);
+    }
+
+    public void applySingle(
+        ServerPlayer player,
+        InteractionHand hand,
+        BlockPos pos,
+        Direction face,
+        @Nullable Vec3 hitLocation
+    ) {
         ItemStack stack = player.getItemInHand(hand);
         if (!BrushItemAccess.isBrush(stack)) {
             return;
@@ -150,7 +174,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
         }
 
         SingleApplyOutcome outcome = applyToTarget(
-            player, level, storage, storage.activeConfig().get(), pos, face
+            player, level, storage, storage.activeConfig().get(), pos, face, hitLocation
         );
         if (outcome.snapshot() != null) {
             UndoService.pushWorldBatch(player, level, "apply_single", List.of(outcome.snapshot()));
@@ -175,7 +199,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
             default -> new String[0];
         };
         sendFeedback(player, S2CBrushFeedbackPacket.singleBlock(
-            cue, 0, pos, outcome.status(), messageKey, args
+            cue, 0, pos, outcome.status(), outcome.highlightBox(), messageKey, args
         ));
     }
 
@@ -358,7 +382,8 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
 
             for (C2SDragPaintPacket.Target target : packet.targets()) {
                 BlockPos pos = target.pos();
-                if (!stroke.processed.add(pos)) {
+                Object subKey = resolveSubTargetKey(level, player, pos, target.face(), target.hitLocation());
+                if (!stroke.processed.add(new DragStrokeManager.ProcessedTarget(pos, subKey))) {
                     continue;
                 }
                 if (!BrushPermissionGuard.canApplySingleOrDrag(player, level, pos)) {
@@ -368,9 +393,11 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
                     ));
                     continue;
                 }
-                SingleApplyOutcome outcome = applyToTarget(player, level, storage, activeData, pos, target.face());
+                SingleApplyOutcome outcome = applyToTarget(
+                    player, level, storage, activeData, pos, target.face(), target.hitLocation()
+                );
                 highlights.add(new S2CBrushFeedbackPacket.HighlightEntry(
-                    pos, outcome.status(), S2CBrushFeedbackPacket.DEFAULT_HIGHLIGHT_TICKS
+                    pos, outcome.status(), S2CBrushFeedbackPacket.DEFAULT_HIGHLIGHT_TICKS, outcome.highlightBox()
                 ));
                 if (outcome.snapshot() != null) {
                     stroke.snapshots.add(outcome.snapshot());
@@ -472,12 +499,14 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
             if (!BrushPermissionGuard.canApplyBoxBlock(player, level, immutable)) {
                 continue;
             }
-            SingleApplyOutcome outcome = applyToTarget(player, level, storage, activeData, immutable, packet.clickedFace());
+            SingleApplyOutcome outcome = applyToTarget(
+                player, level, storage, activeData, immutable, packet.clickedFace(), null
+            );
             if (outcome.snapshot() != null) {
                 snapshots.add(outcome.snapshot());
                 if (highlights.size() < maxHighlights) {
                     highlights.add(new S2CBrushFeedbackPacket.HighlightEntry(
-                        immutable, outcome.status(), S2CBrushFeedbackPacket.DEFAULT_HIGHLIGHT_TICKS
+                        immutable, outcome.status(), S2CBrushFeedbackPacket.DEFAULT_HIGHLIGHT_TICKS, outcome.highlightBox()
                     ));
                 }
             }
@@ -553,9 +582,10 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
         BrushStorageComponent storage,
         BrushConfigData data,
         BlockPos pos,
-        Direction clickedFace
+        Direction clickedFace,
+        @Nullable Vec3 hitLocation
     ) {
-        BrushContext baseCtx = BrushContext.of(level, pos, player, clickedFace);
+        BrushContext baseCtx = BrushContext.of(level, pos, player, clickedFace, hitLocation);
         Direction sourceFacing = extractSourceFacing(data);
         BrushContext ctx = sourceFacing == null ? baseCtx : baseCtx.withSourceFacing(sourceFacing);
 
@@ -568,10 +598,11 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
             ctx, data, options, tx, ConfigBrushServerConfig::isAdapterDisabled
         );
         ApplyResult result = dispatch.result();
+        AABB highlightBox = dispatch.adapter() == null ? null : resolveFirstPreviewBox(dispatch.adapter(), ctx);
 
         if (!result.modified() || dispatch.adapter() == null) {
             tx.rollback();
-            return new SingleApplyOutcome(result.status(), null);
+            return new SingleApplyOutcome(result.status(), null, highlightBox);
         }
         tx.commit();
 
@@ -582,9 +613,40 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
             dispatch.adapter().id(),
             result.previousSnapshot(),
             result.consumedDeltas().isEmpty() ? tx.recordedDeltas() : result.consumedDeltas(),
-            creative
+            creative,
+            clickedFace,
+            hitLocation
         );
-        return new SingleApplyOutcome(result.status(), snapshot);
+        return new SingleApplyOutcome(result.status(), snapshot, highlightBox);
+    }
+
+    private static @Nullable Object resolveSubTargetKey(
+        ServerLevel level,
+        ServerPlayer player,
+        BlockPos pos,
+        Direction face,
+        @Nullable Vec3 hitLocation
+    ) {
+        BrushContext ctx = BrushContext.of(level, pos, player, face, hitLocation);
+        Optional<IConfigAdapter> adapterOpt = ConfigAdapterRegistry.get()
+            .findAdapter(ctx, ConfigBrushServerConfig::isAdapterDisabled);
+        if (adapterOpt.isEmpty()) {
+            return null;
+        }
+        try {
+            return adapterOpt.get().previewTargetKey(ctx);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static @Nullable AABB resolveFirstPreviewBox(IConfigAdapter adapter, BrushContext ctx) {
+        try {
+            List<AABB> boxes = adapter.getPreviewBoxes(ctx);
+            return boxes != null && !boxes.isEmpty() ? boxes.get(0) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static BrushConfigData ensureSourceFacing(BrushConfigData data, BrushContext ctx) {
@@ -625,6 +687,10 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
         BrushNetwork.sendToPlayer(player, packet);
     }
 
-    private record SingleApplyOutcome(CompatibilityStatus status, @Nullable UndoSnapshot snapshot) {
+    private record SingleApplyOutcome(
+        CompatibilityStatus status,
+        @Nullable UndoSnapshot snapshot,
+        @Nullable AABB highlightBox
+    ) {
     }
 }
