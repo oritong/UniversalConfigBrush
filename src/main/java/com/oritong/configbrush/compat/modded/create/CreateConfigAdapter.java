@@ -11,7 +11,11 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.Property;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
@@ -36,13 +40,14 @@ public final class CreateConfigAdapter implements IConfigAdapter {
     private static final String CLS_SMART_BE = "com.simibubi.create.foundation.blockEntity.SmartBlockEntity";
     private static final String CLS_FILTER_TYPE = "com.simibubi.create.foundation.blockEntity.behaviour.filtering.FilteringBehaviour";
     private static final String CLS_SCROLL_TYPE = "com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour";
-    private static final String CLS_LINK_TYPE = "com.simibubi.create.foundation.blockEntity.behaviour.linked.LinkBehaviour";
+    private static final String CLS_LINK_TYPE = "com.simibubi.create.content.redstone.link.LinkBehaviour";
+    private static final String CLS_LINK_TYPE_LEGACY = "com.simibubi.create.foundation.blockEntity.behaviour.linked.LinkBehaviour";
 
     private static final String KEY_FILTER = "filter_item";
     private static final String KEY_SCROLL = "scroll_value";
     private static final String KEY_LINK_FIRST = "link_first";
     private static final String KEY_LINK_SECOND = "link_second";
-    private static final String KEY_LINK_MODE = "link_mode";
+    private static final String KEY_LINK_RECEIVER = "link_receiver";
 
     @Override
     public ResourceLocation id() {
@@ -62,7 +67,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         }
         return getBehaviour(be, CLS_FILTER_TYPE) != null
             || getBehaviour(be, CLS_SCROLL_TYPE) != null
-            || getBehaviour(be, CLS_LINK_TYPE) != null;
+            || getLinkBehaviour(be) != null;
     }
 
     @Override
@@ -96,18 +101,32 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             summary.put("value", String.valueOf(val));
         }
 
-        Object link = getBehaviour(be, CLS_LINK_TYPE);
+        Object link = getLinkBehaviour(be);
         if (link != null) {
-            Object freqFirst = ReflectiveBridge.getField(link, "frequencyFirst").orElse(null);
-            Object freqSecond = ReflectiveBridge.getField(link, "frequencyLast").orElse(null);
-            saveFrequency(payload, KEY_LINK_FIRST, freqFirst, ctx);
-            saveFrequency(payload, KEY_LINK_SECOND, freqSecond, ctx);
-            Object mode = ReflectiveBridge.invoke(link, "getMode").orElse(null);
-            if (mode instanceof Enum<?> e) {
-                payload.putString(KEY_LINK_MODE, e.name());
-                summary.put("link_mode", e.name());
+            ItemStack first = readLinkFrequency(link, true);
+            ItemStack second = readLinkFrequency(link, false);
+            saveGhost(payload, KEY_LINK_FIRST, first, ctx);
+            saveGhost(payload, KEY_LINK_SECOND, second, ctx);
+            if (!first.isEmpty()) {
+                summary.put("freq_1", first.getHoverName().getString());
             }
-            summary.put("redstone_link", "configured");
+            if (!second.isEmpty()) {
+                summary.put("freq_2", second.getHoverName().getString());
+            }
+            BooleanProperty receiverProp = findReceiverProperty(ctx.state());
+            if (receiverProp != null) {
+                boolean isReceiver = ctx.state().getValue(receiverProp);
+                payload.putBoolean(KEY_LINK_RECEIVER, isReceiver);
+                summary.put("link_mode", isReceiver ? "receive" : "transmit");
+            } else {
+                Object listening = ReflectiveBridge.invoke(link, "isListening").orElse(null);
+                if (listening instanceof Boolean b) {
+                    summary.put("link_mode", b ? "receive" : "transmit");
+                }
+            }
+            if (summary.isEmpty()) {
+                summary.put("redstone_link", "empty");
+            }
         }
 
         if (payload.isEmpty()) {
@@ -141,13 +160,15 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             Object filter = getBehaviour(be, CLS_FILTER_TYPE);
             if (filter != null) {
                 comparedAny = true;
-                ItemStack cur = ReflectiveBridge.invoke(filter, "getFilter").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
+                ItemStack cur = ReflectiveBridge.invoke(filter, "getFilter").orElse(null) instanceof ItemStack s
+                    ? ReflectiveBridge.stripToGhost(s)
+                    : ItemStack.EMPTY;
                 ItemStack want = readGhost(payload.getCompound(KEY_FILTER), ctx);
-                if (!ItemStack.isSameItemSameComponents(cur, want)) {
+                if (!sameGhostStack(cur, want)) {
                     changes.add(new ConfigDiff.DiffEntry(
                         "filter",
-                        cur.isEmpty() ? "empty" : cur.getHoverName().getString(),
-                        want.isEmpty() ? "empty" : want.getHoverName().getString()
+                        stackLabel(cur),
+                        stackLabel(want)
                     ));
                 }
             }
@@ -165,17 +186,33 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             }
         }
 
-        if ((payload.contains(KEY_LINK_FIRST) || payload.contains(KEY_LINK_SECOND))) {
-            Object link = getBehaviour(be, CLS_LINK_TYPE);
+        if (payload.contains(KEY_LINK_FIRST) || payload.contains(KEY_LINK_SECOND) || payload.contains(KEY_LINK_RECEIVER)) {
+            Object link = getLinkBehaviour(be);
             if (link != null) {
                 comparedAny = true;
-                ItemStack curFirst = readFreqStack(ReflectiveBridge.getField(link, "frequencyFirst").orElse(null));
-                ItemStack curSecond = readFreqStack(ReflectiveBridge.getField(link, "frequencyLast").orElse(null));
+                ItemStack curFirst = readLinkFrequency(link, true);
+                ItemStack curSecond = readLinkFrequency(link, false);
                 ItemStack wantFirst = readGhost(payload.getCompound(KEY_LINK_FIRST), ctx);
                 ItemStack wantSecond = readGhost(payload.getCompound(KEY_LINK_SECOND), ctx);
-                if (!ItemStack.isSameItemSameComponents(curFirst, wantFirst)
-                    || !ItemStack.isSameItemSameComponents(curSecond, wantSecond)) {
-                    changes.add(new ConfigDiff.DiffEntry("link_frequency", "current", "blueprint"));
+                if (!sameGhostStack(curFirst, wantFirst)) {
+                    changes.add(new ConfigDiff.DiffEntry("freq_1", stackLabel(curFirst), stackLabel(wantFirst)));
+                }
+                if (!sameGhostStack(curSecond, wantSecond)) {
+                    changes.add(new ConfigDiff.DiffEntry("freq_2", stackLabel(curSecond), stackLabel(wantSecond)));
+                }
+                if (payload.contains(KEY_LINK_RECEIVER)) {
+                    BooleanProperty receiverProp = findReceiverProperty(ctx.state());
+                    if (receiverProp != null) {
+                        boolean curReceiver = ctx.state().getValue(receiverProp);
+                        boolean wantReceiver = payload.getBoolean(KEY_LINK_RECEIVER);
+                        if (curReceiver != wantReceiver) {
+                            changes.add(new ConfigDiff.DiffEntry(
+                                "link_mode",
+                                curReceiver ? "receive" : "transmit",
+                                wantReceiver ? "receive" : "transmit"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -207,9 +244,11 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             Object filter = getBehaviour(be, CLS_FILTER_TYPE);
             if (filter != null) {
                 comparedAny = true;
-                ItemStack cur = ReflectiveBridge.invoke(filter, "getFilter").orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
+                ItemStack cur = ReflectiveBridge.invoke(filter, "getFilter").orElse(null) instanceof ItemStack s
+                    ? ReflectiveBridge.stripToGhost(s)
+                    : ItemStack.EMPTY;
                 ItemStack want = readGhost(payload.getCompound(KEY_FILTER), ctx);
-                if (!ItemStack.isSameItemSameComponents(cur, want)) {
+                if (!sameGhostStack(cur, want)) {
                     ReflectiveBridge.invokeAny(filter, "setFilter", want);
                     modified = true;
                 }
@@ -229,15 +268,53 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_LINK_FIRST) || payload.contains(KEY_LINK_SECOND)) {
-            Object link = getBehaviour(be, CLS_LINK_TYPE);
+        if (payload.contains(KEY_LINK_FIRST) || payload.contains(KEY_LINK_SECOND) || payload.contains(KEY_LINK_RECEIVER)) {
+            Object link = getLinkBehaviour(be);
             if (link != null) {
                 comparedAny = true;
+                BlockEntity activeBe = be;
+                Object activeLink = link;
+
+                // Apply Redstone Link receive/transmit BlockState first so LinkBehaviour rebinds cleanly.
+                if (payload.contains(KEY_LINK_RECEIVER)) {
+                    BlockState state = ctx.level().getBlockState(ctx.pos());
+                    BooleanProperty receiverProp = findReceiverProperty(state);
+                    if (receiverProp != null) {
+                        boolean curReceiver = state.getValue(receiverProp);
+                        boolean wantReceiver = payload.getBoolean(KEY_LINK_RECEIVER);
+                        if (curReceiver != wantReceiver) {
+                            ctx.level().setBlock(ctx.pos(), state.setValue(receiverProp, wantReceiver), Block.UPDATE_ALL);
+                            BlockEntity refreshed = ctx.level().getBlockEntity(ctx.pos());
+                            if (refreshed != null) {
+                                activeBe = refreshed;
+                                ReflectiveBridge.invoke(activeBe, "createLink");
+                                Object refreshedLink = getLinkBehaviour(activeBe);
+                                if (refreshedLink != null) {
+                                    activeLink = refreshedLink;
+                                }
+                            }
+                            modified = true;
+                        }
+                    }
+                }
+
+                ItemStack curFirst = readLinkFrequency(activeLink, true);
+                ItemStack curSecond = readLinkFrequency(activeLink, false);
                 ItemStack wantFirst = readGhost(payload.getCompound(KEY_LINK_FIRST), ctx);
                 ItemStack wantSecond = readGhost(payload.getCompound(KEY_LINK_SECOND), ctx);
-                ReflectiveBridge.invokeAny(link, "setFrequency", true, wantFirst);
-                ReflectiveBridge.invokeAny(link, "setFrequency", false, wantSecond);
-                modified = true;
+
+                if (!sameGhostStack(curFirst, wantFirst)) {
+                    ReflectiveBridge.invokeAny(activeLink, "setFrequency", true, wantFirst);
+                    modified = true;
+                }
+                if (!sameGhostStack(curSecond, wantSecond)) {
+                    ReflectiveBridge.invokeAny(activeLink, "setFrequency", false, wantSecond);
+                    modified = true;
+                }
+                if (modified) {
+                    ReflectiveBridge.invoke(activeBe, "updateTransmittedSignal");
+                    be = activeBe;
+                }
             }
         }
 
@@ -252,6 +329,14 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         return ApplyResult.success(previous, "Applied Create configuration");
     }
 
+    private static @Nullable Object getLinkBehaviour(BlockEntity be) {
+        Object link = getBehaviour(be, CLS_LINK_TYPE);
+        if (link != null) {
+            return link;
+        }
+        return getBehaviour(be, CLS_LINK_TYPE_LEGACY);
+    }
+
     private static @Nullable Object getBehaviour(BlockEntity be, String behaviourClassName) {
         Object typeObj = ReflectiveBridge.getStaticField(behaviourClassName, "TYPE").orElse(null);
         if (typeObj == null) {
@@ -260,8 +345,27 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         return ReflectiveBridge.invokeAny(be, "getBehaviour", typeObj).orElse(null);
     }
 
-    private static void saveFrequency(CompoundTag payload, String key, @Nullable Object freq, BrushContext ctx) {
-        ItemStack stack = readFreqStack(freq);
+    private static @Nullable BooleanProperty findReceiverProperty(BlockState state) {
+        for (Property<?> prop : state.getProperties()) {
+            if (prop instanceof BooleanProperty bp && "receiver".equals(bp.getName())) {
+                return bp;
+            }
+        }
+        return null;
+    }
+
+    private static ItemStack readLinkFrequency(Object link, boolean first) {
+        Object freqObj = ReflectiveBridge.getField(link, first ? "frequencyFirst" : "frequencyLast").orElse(null);
+        if (freqObj == null) {
+            Object couple = ReflectiveBridge.invoke(link, "getNetworkKey").orElse(null);
+            if (couple != null) {
+                freqObj = ReflectiveBridge.invoke(couple, first ? "getFirst" : "getSecond").orElse(null);
+            }
+        }
+        return readFreqStack(freqObj);
+    }
+
+    private static void saveGhost(CompoundTag payload, String key, ItemStack stack, BrushContext ctx) {
         if (stack.isEmpty()) {
             payload.put(key, new CompoundTag());
         } else {
@@ -282,5 +386,19 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             return ItemStack.EMPTY;
         }
         return ReflectiveBridge.stripToGhost(ItemStack.parseOptional(ctx.level().registryAccess(), tag));
+    }
+
+    private static boolean sameGhostStack(ItemStack a, ItemStack b) {
+        if (a.isEmpty() && b.isEmpty()) {
+            return true;
+        }
+        if (a.isEmpty() || b.isEmpty()) {
+            return false;
+        }
+        return ItemStack.isSameItemSameComponents(a, b);
+    }
+
+    private static String stackLabel(ItemStack stack) {
+        return stack.isEmpty() ? "empty" : stack.getHoverName().getString();
     }
 }
