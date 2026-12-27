@@ -40,6 +40,15 @@ public final class ClientPreviewCache {
         }
     }
 
+    public record CapturePreview(boolean capturable, String targetLabel, List<AABB> previewBoxes) {
+        public static final CapturePreview NONE = new CapturePreview(false, "", List.of());
+
+        public CapturePreview {
+            targetLabel = targetLabel == null ? "" : targetLabel;
+            previewBoxes = previewBoxes == null ? List.of() : List.copyOf(previewBoxes);
+        }
+    }
+
     public record BoxBlockEntry(BlockPos pos, CompatibilityStatus status) {
     }
 
@@ -73,6 +82,14 @@ public final class ClientPreviewCache {
     private static boolean singleCreative;
     private static @Nullable HoveredPreview singlePreview;
 
+    // Sneak capture preview cache
+    private static long captureCachedTick = Long.MIN_VALUE;
+    private static @Nullable BlockPos capturePos;
+    private static @Nullable BlockState captureState;
+    private static @Nullable Direction captureFace;
+    private static @Nullable Object captureTargetKey;
+    private static @Nullable CapturePreview capturePreview;
+
     // Box-select preview cache
     private static long boxCachedTick = Long.MIN_VALUE;
     private static @Nullable BlockPos boxAnchorA;
@@ -90,6 +107,8 @@ public final class ClientPreviewCache {
     public static void invalidate() {
         singleCachedTick = Long.MIN_VALUE;
         singlePreview = null;
+        captureCachedTick = Long.MIN_VALUE;
+        capturePreview = null;
         boxCachedTick = Long.MIN_VALUE;
         boxSnapshot = null;
     }
@@ -175,6 +194,68 @@ public final class ClientPreviewCache {
         singleCreative = creative;
         singlePreview = computed;
         return computed;
+    }
+
+    public static CapturePreview getCapturePreview(
+        Level level,
+        Player player,
+        BlockPos pos,
+        Direction clickedFace,
+        @Nullable Vec3 hitLocation
+    ) {
+        long now = level.getGameTime();
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir()) {
+            return CapturePreview.NONE;
+        }
+        BrushContext ctx = BrushContext.of(level, pos.immutable(), player, clickedFace, hitLocation);
+        Optional<IConfigAdapter> adapterOpt = ConfigAdapterRegistry.get().findAdapter(ctx, id -> false);
+        IConfigAdapter adapter = adapterOpt.orElse(null);
+        Object targetKey = resolveTargetKey(adapter, ctx, clickedFace);
+
+        if (capturePreview != null
+            && now >= captureCachedTick
+            && (now - captureCachedTick) < CACHE_TTL_TICKS
+            && pos.equals(capturePos)
+            && state == captureState
+            && clickedFace == captureFace
+            && Objects.equals(targetKey, captureTargetKey)) {
+            return capturePreview;
+        }
+
+        CapturePreview computed = CapturePreview.NONE;
+        if (adapter != null && safeCanCapturePreview(adapter, ctx)) {
+            String label = safePreviewTargetLabel(adapter, ctx);
+            List<AABB> boxes = resolvePreviewBoxes(adapter, ctx);
+            computed = new CapturePreview(true, label, boxes);
+        }
+
+        captureCachedTick = now;
+        capturePos = pos.immutable();
+        captureState = state;
+        captureFace = clickedFace;
+        captureTargetKey = targetKey;
+        capturePreview = computed;
+        return computed;
+    }
+
+    private static boolean safeCanCapturePreview(IConfigAdapter adapter, BrushContext ctx) {
+        try {
+            return adapter.canCapturePreview(ctx);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String safePreviewTargetLabel(IConfigAdapter adapter, BrushContext ctx) {
+        try {
+            String label = adapter.previewTargetLabel(ctx);
+            if (label != null && !label.isEmpty()) {
+                return label;
+            }
+        } catch (Throwable ignored) {
+        }
+        return ctx.state().getBlock().getName().getString();
     }
 
     public static BoxPreviewSnapshot getBoxPreview(

@@ -201,6 +201,34 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean canCapturePreview(BrushContext ctx) {
+        BlockEntity be = ctx.blockEntity();
+        if (be == null) {
+            return false;
+        }
+        if (ReflectiveBridge.isInstance(be, CLS_MACHINE_BE)) {
+            return true;
+        }
+        if (ReflectiveBridge.isInstance(be, CLS_PIPE_BE)) {
+            ResolvedPipeTarget target = resolvePipeTarget(ctx, be, null);
+            return target != null && target.isConfigurableHead();
+        }
+        return false;
+    }
+
+    @Override
+    public String previewTargetLabel(BrushContext ctx) {
+        BlockEntity be = ctx.blockEntity();
+        if (be != null && ReflectiveBridge.isInstance(be, CLS_PIPE_BE)) {
+            ResolvedPipeTarget target = resolvePipeTarget(ctx, be, null);
+            if (target != null && target.isConfigurableHead()) {
+                return resolvePipeDisplayName(ctx, target);
+            }
+        }
+        return IConfigAdapter.super.previewTargetLabel(ctx);
+    }
+
+    @Override
     public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
         if (IConfigAdapter.super.isCompatibleNamespace(targetNamespace, sourceNamespace)) {
             return true;

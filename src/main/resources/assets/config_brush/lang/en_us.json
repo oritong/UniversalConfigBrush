@@ -62,5 +62,10 @@
   "hud.config_brush.diff.partial": "Partial (Missing Items)",
   "hud.config_brush.diff.incompatible": "Incompatible",
   "hud.config_brush.diff.missing_item": "Missing %s ×%s",
-  "hud.config_brush.diff.box_preview": "Box: %s compatible block(s)"
+  "hud.config_brush.diff.box_preview": "Box: %s compatible block(s)",
+
+  "guide.config_brush.name": "Universal Config Brush Guide",
+  "guide.config_brush.tooltip": "Controls, modes, anti-dupe sync, and mod compatibility.",
+  "hud.config_brush.capture.ready": "Copy: %s",
+  "hud.config_brush.diff.sneak_to_copy": "Sneak + RMB to copy"
 }

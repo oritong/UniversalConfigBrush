@@ -38,6 +38,7 @@ public final class WorldPreviewRenderer {
     private static final int MAX_ACTIVE_HIGHLIGHTS = 256;
     private static final double BLOCK_INFLATE = 0.004D;
     private static final double BOX_INFLATE = 0.012D;
+    private static final int CAPTURE_PREVIEW_RGB = 0x3DD9E8;
 
     private record ActiveHighlight(
         BlockPos pos,
@@ -99,13 +100,15 @@ public final class WorldPreviewRenderer {
             ? bhr
             : null;
 
+        boolean sneaking = mc.player.isShiftKeyDown();
+        boolean hasCapturePreview = !heldBrush.isEmpty() && sneaking && blockHit != null;
         boolean hasHoverPreview = !heldBrush.isEmpty() && activeConfigOpt.isPresent() && blockHit != null;
         boolean hasBoxAnchorOnly = !heldBrush.isEmpty()
             && activeConfigOpt.isPresent()
             && storage.mode() == BrushMode.BOX_SELECT
             && storage.boxAnchorPos().isPresent();
 
-        if (ACTIVE_HIGHLIGHTS.isEmpty() && !hasHoverPreview && !hasBoxAnchorOnly) {
+        if (ACTIVE_HIGHLIGHTS.isEmpty() && !hasCapturePreview && !hasHoverPreview && !hasBoxAnchorOnly) {
             return;
         }
 
@@ -134,8 +137,27 @@ public final class WorldPreviewRenderer {
             outlines.add(new BoxDraw(box, rgb, 0.95F * ease));
         }
 
-        // 2. Active brush hover / 3D box-select preview
-        if (activeConfigOpt.isPresent() && !heldBrush.isEmpty()) {
+        // 2. Sneak capture preview (works with both empty and loaded brushes)
+        if (hasCapturePreview) {
+            BlockPos targetPos = blockHit.getBlockPos();
+            ClientPreviewCache.CapturePreview capture = ClientPreviewCache.getCapturePreview(
+                mc.level, mc.player, targetPos, blockHit.getDirection(), blockHit.getLocation()
+            );
+            if (capture.capturable()) {
+                List<AABB> boxes = capture.previewBoxes();
+                if (!boxes.isEmpty()) {
+                    for (AABB partBox : boxes) {
+                        AABB inflated = partBox.inflate(BLOCK_INFLATE);
+                        fills.add(new BoxDraw(inflated, CAPTURE_PREVIEW_RGB, 0.15F));
+                        outlines.add(new BoxDraw(inflated, CAPTURE_PREVIEW_RGB, 0.92F));
+                    }
+                } else {
+                    AABB blockBox = new AABB(targetPos).inflate(BLOCK_INFLATE);
+                    fills.add(new BoxDraw(blockBox, CAPTURE_PREVIEW_RGB, 0.15F));
+                    outlines.add(new BoxDraw(blockBox, CAPTURE_PREVIEW_RGB, 0.92F));
+                }
+            }
+        } else if (activeConfigOpt.isPresent() && !heldBrush.isEmpty()) {
             BrushConfigData activeConfig = activeConfigOpt.get();
             if (storage.mode() == BrushMode.BOX_SELECT && storage.boxAnchorPos().isPresent()) {
                 BlockPos anchorA = storage.boxAnchorPos().get();
@@ -179,9 +201,19 @@ public final class WorldPreviewRenderer {
                     mc.level, mc.player, targetPos, blockHit.getDirection(), blockHit.getLocation(), storage, activeConfig
                 );
                 ConfigDiff diff = hovered.diff();
+                boolean suppressBox = false;
+                if (diff.status() == CompatibilityStatus.INCOMPATIBLE) {
+                    ClientPreviewCache.CapturePreview capture = ClientPreviewCache.getCapturePreview(
+                        mc.level, mc.player, targetPos, blockHit.getDirection(), blockHit.getLocation()
+                    );
+                    if (!capture.capturable()) {
+                        suppressBox = true;
+                    }
+                }
+                if (!suppressBox) {
                 int rgb = diff.status().rgb();
-                float fillAlpha = diff.status() == CompatibilityStatus.INCOMPATIBLE ? 0.08F : 0.14F;
-                float lineAlpha = diff.status() == CompatibilityStatus.INCOMPATIBLE ? 0.72F : 0.92F;
+                float fillAlpha = diff.status() == CompatibilityStatus.INCOMPATIBLE ? 0.07F : 0.14F;
+                float lineAlpha = diff.status() == CompatibilityStatus.INCOMPATIBLE ? 0.65F : 0.92F;
 
                 List<AABB> boxes = hovered.previewBoxes();
                 if (!boxes.isEmpty()) {
@@ -194,6 +226,7 @@ public final class WorldPreviewRenderer {
                     AABB blockBox = new AABB(targetPos).inflate(BLOCK_INFLATE);
                     fills.add(new BoxDraw(blockBox, rgb, fillAlpha));
                     outlines.add(new BoxDraw(blockBox, rgb, lineAlpha));
+                }
                 }
             }
         }

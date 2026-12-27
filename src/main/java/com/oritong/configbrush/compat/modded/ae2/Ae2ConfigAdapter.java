@@ -145,6 +145,27 @@ public final class Ae2ConfigAdapter implements IConfigAdapter {
     }
 
     @Override
+    public boolean canCapturePreview(BrushContext ctx) {
+        SelectedTarget selected = resolveSelectedTarget(ctx);
+        if (selected == null) {
+            return false;
+        }
+        return Ae2P2pMemoryCardBridge.isP2pPart(selected.target())
+            || isConfigurableTarget(selected.target());
+    }
+
+    @Override
+    public String previewTargetLabel(BrushContext ctx) {
+        SelectedTarget selected = resolveSelectedTarget(ctx);
+        if (selected != null) {
+            return selected.isPart()
+                ? resolvePartDisplayName(selected.target(), ctx.state())
+                : ctx.state().getBlock().getName().getString();
+        }
+        return IConfigAdapter.super.previewTargetLabel(ctx);
+    }
+
+    @Override
     public boolean isCompatibleNamespace(String targetNamespace, String sourceNamespace) {
         if (IConfigAdapter.super.isCompatibleNamespace(targetNamespace, sourceNamespace)) {
             return true;

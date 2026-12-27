@@ -38,6 +38,7 @@ public final class CrosshairDiffHudLayer {
     private static final int LINE_HEIGHT = 10;
     private static final int PADDING_X = 6;
     private static final int PADDING_Y = 5;
+    private static final int CAPTURE_ACCENT_RGB = 0x3DD9E8;
 
     private record Line(Component text, int color) {
     }
@@ -58,18 +59,34 @@ public final class CrosshairDiffHudLayer {
         if (brushStack.isEmpty()) {
             return;
         }
+        if (!(mc.hitResult instanceof BlockHitResult blockHit) || blockHit.getType() != HitResult.Type.BLOCK) {
+            return;
+        }
+
+        BlockPos hitPos = blockHit.getBlockPos();
+        Font font = mc.font;
+
+        // Sneak capture preview HUD (works with both empty and loaded brushes)
+        if (mc.player.isShiftKeyDown()) {
+            ClientPreviewCache.CapturePreview capture = ClientPreviewCache.getCapturePreview(
+                mc.level, mc.player, hitPos, blockHit.getDirection(), blockHit.getLocation()
+            );
+            if (!capture.capturable()) {
+                return;
+            }
+            String label = truncate(font, capture.targetLabel(), MAX_CONTENT_WIDTH - 24);
+            Component header = Component.translatable("hud.config_brush.capture.ready", label);
+            renderCard(guiGraphics, font, header, CAPTURE_ACCENT_RGB, CAPTURE_ACCENT_RGB, List.of());
+            return;
+        }
+
         BrushStorageComponent storage = BrushComponents.get(brushStack);
         Optional<BrushConfigData> activeConfigOpt = storage.activeConfig();
         if (activeConfigOpt.isEmpty()) {
             return;
         }
 
-        if (!(mc.hitResult instanceof BlockHitResult blockHit) || blockHit.getType() != HitResult.Type.BLOCK) {
-            return;
-        }
-
         BrushConfigData activeConfig = activeConfigOpt.get();
-        BlockPos hitPos = blockHit.getBlockPos();
         ConfigDiff diff = ClientPreviewCache.getHoveredDiff(
             mc.level, mc.player, hitPos, blockHit.getDirection(), blockHit.getLocation(), storage, activeConfig
         );
@@ -87,8 +104,17 @@ public final class CrosshairDiffHudLayer {
             );
         }
 
-        Font font = mc.font;
         CompatibilityStatus status = diff.status();
+        boolean capturableDifferentTarget = false;
+        if (status == CompatibilityStatus.INCOMPATIBLE && boxPreview == null) {
+            ClientPreviewCache.CapturePreview capture = ClientPreviewCache.getCapturePreview(
+                mc.level, mc.player, hitPos, blockHit.getDirection(), blockHit.getLocation()
+            );
+            if (!capture.capturable()) {
+                return;
+            }
+            capturableDifferentTarget = true;
+        }
         int accentRgb = status.rgb();
         if (boxPreview != null && boxPreview.tooLarge()) {
             accentRgb = CompatibilityStatus.INCOMPATIBLE.rgb();
@@ -148,6 +174,22 @@ public final class CrosshairDiffHudLayer {
             bodyLines.add(new Line(Component.literal(truncatedWarn), 0xFFFFC14D));
         }
 
+        if (capturableDifferentTarget && bodyLines.isEmpty()) {
+            Component hint = Component.translatable("hud.config_brush.diff.sneak_to_copy");
+            bodyLines.add(new Line(Component.literal(truncate(font, hint.getString(), MAX_CONTENT_WIDTH)), 0xFF9AA5B8));
+        }
+
+        renderCard(guiGraphics, font, header, accentRgb, status.rgb(), bodyLines);
+    }
+
+    private static void renderCard(
+        GuiGraphics guiGraphics,
+        Font font,
+        Component header,
+        int accentRgb,
+        int dotRgb,
+        List<Line> bodyLines
+    ) {
         // Compute card geometry (body lines are already bounded to MAX_CONTENT_WIDTH)
         int headerW = 10 + font.width(header); // 6px dot + 4px gap + header text
         int contentW = headerW;
@@ -176,8 +218,8 @@ public final class CrosshairDiffHudLayer {
         // Status dot + header
         int textX = x + PADDING_X + 2;
         int cursorY = y + PADDING_Y;
-        guiGraphics.fill(textX, cursorY + 2, textX + 5, cursorY + 7, 0xFF000000 | status.rgb());
-        guiGraphics.drawString(font, header, textX + 9, cursorY, 0xFF000000 | brighten(status.rgb()), false);
+        guiGraphics.fill(textX, cursorY + 2, textX + 5, cursorY + 7, 0xFF000000 | dotRgb);
+        guiGraphics.drawString(font, header, textX + 9, cursorY, 0xFF000000 | brighten(dotRgb), false);
         cursorY += LINE_HEIGHT;
 
         // Body lines

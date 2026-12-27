@@ -53,6 +53,22 @@ public interface IConfigAdapter {
     }
 
     /**
+     * Zero-side-effect check for whether the exact block or sub-block target under {@code ctx}
+     * can currently be captured via Sneak + Right-Click (used for Sneak capture preview).
+     */
+    default boolean canCapturePreview(BrushContext ctx) {
+        return supports(ctx);
+    }
+
+    /**
+     * Human-readable label for the exact block or sub-block target under {@code ctx}
+     * (e.g. an AE2 panel part name or MI pipe item name) shown in Sneak capture preview.
+     */
+    default String previewTargetLabel(BrushContext ctx) {
+        return ctx.state().getBlock().getName().getString();
+    }
+
+    /**
      * Checks whether {@code data} captured by this adapter can be applied to {@code targetCtx}.
      * Enforces adapter identity, target support, and namespace compatibility by default.
      */
