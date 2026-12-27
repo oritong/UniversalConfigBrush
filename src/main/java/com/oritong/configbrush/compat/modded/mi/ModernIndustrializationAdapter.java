@@ -60,6 +60,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
 
     private static final String CLS_MACHINE_BE = "aztech.modern_industrialization.machines.MachineBlockEntity";
     private static final String CLS_PIPE_BE = "aztech.modern_industrialization.pipes.impl.PipeBlockEntity";
+    private static final String CLS_PIPE_NODE = "aztech.modern_industrialization.pipes.api.PipeNetworkNode";
     private static final String CLS_PIPE_BLOCK = "aztech.modern_industrialization.pipes.impl.PipeBlock";
     private static final String CLS_ITEM_NODE = "aztech.modern_industrialization.pipes.item.ItemNetworkNode";
     private static final String CLS_FLUID_NODE = "aztech.modern_industrialization.pipes.fluid.FluidNetworkNode";
@@ -1467,7 +1468,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
     }
 
     private static ResolvedPipeTarget buildResolvedPipeTarget(BlockEntity be, BlockPos pos, PipePartCandidate candidate) {
-        Object node = findNodeForPipeType(be, candidate.pipeType());
+        Object node = findNodeForPipeType(be, candidate.pipeType(), candidate.pipeTypeId());
         boolean isItem = node != null
             ? ReflectiveBridge.isInstance(node, CLS_ITEM_NODE)
             : isItemPipeTypeId(candidate.pipeTypeId());
@@ -1477,6 +1478,9 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         Object conn = (node != null && candidate.direction() != null && (isItem || isFluid))
             ? findConnectionForDirection(node, candidate.direction())
             : null;
+        boolean opensGui = candidate.opensGui()
+            || conn != null
+            || isBlockEndpointInClientMap(be, candidate.pipeType(), candidate.direction());
         List<AABB> worldBoxes = List.of(candidate.localBounds().move(pos));
         return new ResolvedPipeTarget(
             candidate.pipeType(),
@@ -1484,7 +1488,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
             node,
             conn,
             candidate.direction(),
-            candidate.opensGui(),
+            opensGui,
             isItem,
             isFluid,
             worldBoxes
@@ -1499,34 +1503,120 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         return typeId != null && typeId.toLowerCase(Locale.ROOT).contains("fluid_pipe");
     }
 
-    private static @Nullable Object findNodeForPipeType(BlockEntity be, @Nullable Object pipeType) {
-        if (pipeType == null) {
+    private static boolean isPipeNodeInstance(@Nullable Object obj) {
+        if (obj == null) {
+            return false;
+        }
+        return ReflectiveBridge.isInstance(obj, CLS_ITEM_NODE)
+            || ReflectiveBridge.isInstance(obj, CLS_FLUID_NODE)
+            || ReflectiveBridge.isInstance(obj, CLS_PIPE_NODE);
+    }
+
+    /**
+     * In MI's {@code PipeBlockEntity}, {@code connections} is {@code SortedMap<PipeNetworkType, PipeEndpointType[]>}
+     * (synced to clients for rendering/shapes), whereas {@code nodes} is {@code SortedMap<PipeNetworkType, PipeNetworkNode>}
+     * (server-side network nodes). Never return a {@code PipeEndpointType[]} array as a node.
+     */
+    static @Nullable Object findNodeForPipeType(Object be, @Nullable Object pipeType, @Nullable String pipeTypeId) {
+        if (be == null || pipeType == null) {
             return null;
         }
-        Object mapObj = ReflectiveBridge.getField(be, "connections").orElse(null);
-        if (mapObj instanceof Map<?, ?> map) {
+        // 1. Direct PipeBlockEntity.nodes map (SortedMap<PipeNetworkType, PipeNetworkNode>)
+        Object nodesMapObj = ReflectiveBridge.getField(be, "nodes").orElse(null);
+        if (nodesMapObj instanceof Map<?, ?> map) {
             Object found = map.get(pipeType);
-            if (found != null) {
+            if (isPipeNodeInstance(found)) {
                 return found;
             }
         }
+        // 2. Direct getter if available
         Optional<Object> direct = ReflectiveBridge.invokeAny(be, "getNode", pipeType);
-        if (direct.isPresent()) {
+        if (direct.isPresent() && isPipeNodeInstance(direct.get())) {
             return direct.get();
         }
+        // 3. Scan PipeBlockEntity.getNodes() matching by PipeNetworkNode.getType() / network.manager.getType()
         Object nodesObj = ReflectiveBridge.invoke(be, "getNodes").orElse(null);
         if (nodesObj instanceof Collection<?> nodes) {
+            Object singleKindMatch = null;
+            int kindMatches = 0;
+            boolean wantItem = isItemPipeTypeId(pipeTypeId);
+            boolean wantFluid = isFluidPipeTypeId(pipeTypeId);
             for (Object node : nodes) {
-                Object nodeType = ReflectiveBridge.invoke(node, "getType").orElse(null);
-                if (nodeType == null) {
-                    nodeType = ReflectiveBridge.getField(node, "type").orElse(null);
-                }
+                Object nodeType = resolveNodePipeType(node);
                 if (Objects.equals(pipeType, nodeType)) {
                     return node;
+                }
+                if (pipeTypeId != null && nodeType != null && pipeTypeId.equals(resolvePipeTypeId(nodeType))) {
+                    return node;
+                }
+                if ((wantItem && ReflectiveBridge.isInstance(node, CLS_ITEM_NODE))
+                    || (wantFluid && ReflectiveBridge.isInstance(node, CLS_FLUID_NODE))) {
+                    singleKindMatch = node;
+                    kindMatches++;
+                }
+            }
+            if (kindMatches == 1) {
+                return singleKindMatch;
+            }
+        }
+        return null;
+    }
+
+    private static @Nullable Object resolveNodePipeType(Object node) {
+        Object t = ReflectiveBridge.invoke(node, "getType").orElse(null);
+        if (t != null) {
+            return t;
+        }
+        t = ReflectiveBridge.getField(node, "type").orElse(null);
+        if (t != null) {
+            return t;
+        }
+        // MI 1.21.1 PipeNetworkNode: node.network.manager.getType() (or getNetwork() / manager.type)
+        Object network = ReflectiveBridge.getField(node, "network")
+            .or(() -> ReflectiveBridge.invoke(node, "getNetwork"))
+            .orElse(null);
+        if (network != null) {
+            Object netType = ReflectiveBridge.invoke(network, "getType")
+                .or(() -> ReflectiveBridge.getField(network, "type"))
+                .orElse(null);
+            if (netType != null) {
+                return netType;
+            }
+            Object manager = ReflectiveBridge.getField(network, "manager")
+                .or(() -> ReflectiveBridge.invoke(network, "getManager"))
+                .orElse(null);
+            if (manager != null) {
+                Object mgrType = ReflectiveBridge.invoke(manager, "getType")
+                    .or(() -> ReflectiveBridge.getField(manager, "type"))
+                    .orElse(null);
+                if (mgrType != null) {
+                    return mgrType;
                 }
             }
         }
         return null;
+    }
+
+    private static boolean isBlockEndpointInClientMap(
+        BlockEntity be,
+        @Nullable Object pipeType,
+        @Nullable Direction direction
+    ) {
+        if (pipeType == null || direction == null) {
+            return false;
+        }
+        Object mapObj = ReflectiveBridge.getField(be, "connections").orElse(null);
+        if (!(mapObj instanceof Map<?, ?> map)) {
+            return false;
+        }
+        Object endpoints = map.get(pipeType);
+        if (endpoints instanceof Enum<?>[] arr) {
+            int idx = direction.get3DDataValue();
+            if (idx >= 0 && idx < arr.length && arr[idx] != null) {
+                return !"PIPE".equals(arr[idx].name());
+            }
+        }
+        return false;
     }
 
     private static @Nullable Object findConnectionForDirection(Object node, Direction direction) {
@@ -1646,7 +1736,7 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
                 continue;
             }
             if (desiredPipeKind != null) {
-                Object node = findNodeForPipeType(be, c.pipeType());
+                Object node = findNodeForPipeType(be, c.pipeType(), c.pipeTypeId());
                 boolean isItem = node != null ? ReflectiveBridge.isInstance(node, CLS_ITEM_NODE) : isItemPipeTypeId(c.pipeTypeId());
                 boolean isFluid = node != null ? ReflectiveBridge.isInstance(node, CLS_FLUID_NODE) : isFluidPipeTypeId(c.pipeTypeId());
                 if (PIPE_KIND_ITEM.equals(desiredPipeKind) && isItem) {
