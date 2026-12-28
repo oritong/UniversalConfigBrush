@@ -261,7 +261,7 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
         if (readNetworkId(be) == want) return true;
         ReflectiveBridge.setField(be, "mNetworkID", want);
         if (readNetworkId(be) == want) return true;
-        writeFluxNbtKey(be, registries, new String[]{"networkID", "networkId", "mNetworkID"}, tag -> tag.putInt("networkID", want), want);
+        writeFluxNbtKey(be, registries, new String[]{"network_id", "networkID", "networkId", "mNetworkID"}, tag -> tag.putInt("network_id", want), want);
         return readNetworkId(be) == want;
     }
 
@@ -301,7 +301,7 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
                 return true;
             }
         }
-        patchFluxNbtBoolean(be, registries, new String[]{"disableLimit", "mDisableLimit"}, want);
+        patchFluxNbtBoolean(be, registries, new String[]{"disable_limit", "disableLimit", "mDisableLimit"}, want);
         return readDisableLimit(be) == want;
     }
 
@@ -313,7 +313,7 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
                 return true;
             }
         }
-        patchFluxNbtBoolean(be, registries, new String[]{"surgeMode", "mSurgeMode"}, want);
+        patchFluxNbtBoolean(be, registries, new String[]{"surge_mode", "surgeMode", "mSurgeMode"}, want);
         return readSurgeMode(be) == want;
     }
 
@@ -325,7 +325,7 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
                 return true;
             }
         }
-        patchFluxNbtBoolean(be, registries, new String[]{"forcedLoading", "mForcedLoading"}, want);
+        patchFluxNbtBoolean(be, registries, new String[]{"forced_loading", "forcedLoading", "mForcedLoading"}, want);
         return readForcedLoading(be) == want;
     }
 

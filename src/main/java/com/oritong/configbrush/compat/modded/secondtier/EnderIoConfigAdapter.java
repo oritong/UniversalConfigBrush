@@ -36,7 +36,7 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
 
     private static final Set<String> SAFE_KEYS = Set.of(
         "RedstoneControl", "redstone_control", "RedstoneMode", "redstone_mode",
-        "IOConfig", "io_config", "AlloySmelterMode", "mode"
+        "IOConfig", "io_config", "AlloySmelterMode", "Mode", "mode"
     );
 
     @Override
