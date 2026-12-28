@@ -5,7 +5,10 @@ import com.oritong.configbrush.api.ApplyResult;
 import com.oritong.configbrush.api.BrushConfigData;
 import com.oritong.configbrush.api.BrushContext;
 import com.oritong.configbrush.api.ConfigDiff;
+import com.oritong.configbrush.api.ConsumableRequirement;
+import com.oritong.configbrush.api.ConsumedDelta;
 import com.oritong.configbrush.api.IConfigAdapter;
+import com.oritong.configbrush.api.IConsumableProvider;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
@@ -22,14 +25,18 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Native soft-compat adapter for Create 1.21.1 ({@code SmartBlockEntity} behaviours).
  *
- * <p>Supports pure virtual configs (zero physical item duplication):
+ * <p>Supports virtual configs and anti-dupe physical filter items:
  * <ul>
- *   <li>{@code FilteringBehaviour}: ghost filter item (count strictly stripped to 1)</li>
+ *   <li>{@code FilteringBehaviour}: regular ghost filter items (pure virtual) AND physical
+ *       Create {@code FilterItem}s (List Filter, Attribute Filter, Package Filter — consumed
+ *       from inventory, returned when replaced/cleared, and extracted on undo)</li>
  *   <li>{@code ScrollValueBehaviour}: numeric settings (e.g. Rotation Speed Controller target RPM)</li>
  *   <li>{@code LinkBehaviour}: Redstone Link frequency pair + receive/transmit mode</li>
  * </ul>
@@ -42,6 +49,15 @@ public final class CreateConfigAdapter implements IConfigAdapter {
     private static final String CLS_SCROLL_TYPE = "com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour";
     private static final String CLS_LINK_TYPE = "com.simibubi.create.content.redstone.link.LinkBehaviour";
     private static final String CLS_LINK_TYPE_LEGACY = "com.simibubi.create.foundation.blockEntity.behaviour.linked.LinkBehaviour";
+    private static final String CLS_FILTER_ITEM = "com.simibubi.create.content.logistics.filter.FilterItem";
+
+    private static final Set<String> KNOWN_CREATE_FILTER_PATHS = Set.of(
+        "filter",
+        "attribute_filter",
+        "package_filter"
+    );
+
+    private static final String SLOT_CREATE_FILTER = "create_filter_item";
 
     private static final String KEY_FILTER = "filter_item";
     private static final String KEY_SCROLL = "scroll_value";
@@ -78,6 +94,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         }
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
+        List<ConsumableRequirement> consumables = new ArrayList<>();
 
         Object filter = getBehaviour(be, CLS_FILTER_TYPE);
         if (filter != null) {
@@ -87,6 +104,19 @@ public final class CreateConfigAdapter implements IConfigAdapter {
                 if (!ghost.isEmpty()) {
                     payload.put(KEY_FILTER, ghost.save(ctx.level().registryAccess()));
                     summary.put("filter", ghost.getHoverName().getString());
+                    if (isPhysicalFilterItem(ghost)) {
+                        ResourceLocation filterId = ReflectiveBridge.itemId(ghost);
+                        if (filterId != null) {
+                            consumables.add(new ConsumableRequirement(
+                                SLOT_CREATE_FILTER,
+                                filterId,
+                                false,
+                                1,
+                                null,
+                                true
+                            ));
+                        }
+                    }
                 } else {
                     payload.put(KEY_FILTER, new CompoundTag());
                     summary.put("filter", "empty");
@@ -138,7 +168,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
             ctx.blockId(),
             ctx.state().getBlock().getName().getString(),
             payload,
-            List.of(),
+            consumables,
             summary
         ));
     }
@@ -154,6 +184,8 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         }
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
+        List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
         boolean comparedAny = false;
 
         if (payload.contains(KEY_FILTER, Tag.TAG_COMPOUND)) {
@@ -165,11 +197,26 @@ public final class CreateConfigAdapter implements IConfigAdapter {
                     : ItemStack.EMPTY;
                 ItemStack want = readGhost(payload.getCompound(KEY_FILTER), ctx);
                 if (!sameGhostStack(cur, want)) {
-                    changes.add(new ConfigDiff.DiffEntry(
-                        "filter",
-                        stackLabel(cur),
-                        stackLabel(want)
-                    ));
+                    boolean wantPhysical = isPhysicalFilterItem(want);
+                    boolean curPhysical = isPhysicalFilterItem(cur);
+                    ResourceLocation wantId = ReflectiveBridge.itemId(want);
+                    ResourceLocation curId = ReflectiveBridge.itemId(cur);
+                    boolean samePhysicalType = wantPhysical && curPhysical && Objects.equals(wantId, curId);
+
+                    if (wantPhysical && !samePhysicalType) {
+                        if (options.applyConsumables() && wantId != null) {
+                            changes.add(new ConfigDiff.DiffEntry("filter", stackLabel(cur), stackLabel(want)));
+                            ConsumableRequirement req = new ConsumableRequirement(
+                                SLOT_CREATE_FILTER, wantId, false, 1, null, true
+                            );
+                            int available = preview.countAvailable(req);
+                            if (available < 1) {
+                                missing.add(new ConfigDiff.MissingConsumable(req, available, 1));
+                            }
+                        }
+                    } else {
+                        changes.add(new ConfigDiff.DiffEntry("filter", stackLabel(cur), stackLabel(want)));
+                    }
                 }
             }
         }
@@ -220,14 +267,27 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         if (!comparedAny) {
             return ConfigDiff.incompatible("Create block lacks matching behaviour");
         }
-        if (changes.isEmpty()) {
+        if (changes.isEmpty() && missing.isEmpty()) {
             return ConfigDiff.noChange("Create configuration already matches");
+        }
+        if (!missing.isEmpty()) {
+            return ConfigDiff.partial(changes, missing, "Missing Create filter item");
         }
         return ConfigDiff.compatible(changes, "Create configuration ready (" + changes.size() + " changes)");
     }
 
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
+        return apply(ctx, data, options, IConsumableProvider.empty());
+    }
+
+    @Override
+    public ApplyResult apply(
+        BrushContext ctx,
+        BrushConfigData data,
+        ApplyOptions options,
+        IConsumableProvider consumables
+    ) {
         if (!isCompatibleTarget(ctx, data)) {
             return ApplyResult.incompatible("Incompatible Create configuration target");
         }
@@ -239,6 +299,7 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
         boolean comparedAny = false;
+        List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         if (payload.contains(KEY_FILTER, Tag.TAG_COMPOUND)) {
             Object filter = getBehaviour(be, CLS_FILTER_TYPE);
@@ -249,8 +310,53 @@ public final class CreateConfigAdapter implements IConfigAdapter {
                     : ItemStack.EMPTY;
                 ItemStack want = readGhost(payload.getCompound(KEY_FILTER), ctx);
                 if (!sameGhostStack(cur, want)) {
-                    ReflectiveBridge.invokeAny(filter, "setFilter", want);
-                    modified = true;
+                    boolean curPhysical = isPhysicalFilterItem(cur);
+                    boolean wantPhysical = isPhysicalFilterItem(want);
+                    ResourceLocation curId = ReflectiveBridge.itemId(cur);
+                    ResourceLocation wantId = ReflectiveBridge.itemId(want);
+
+                    if (wantPhysical) {
+                        if (curPhysical && Objects.equals(curId, wantId)) {
+                            // Same physical FilterItem already seated in the slot: update its rules in-place.
+                            ReflectiveBridge.invokeAny(filter, "setFilter", want.copyWithCount(1));
+                            modified = true;
+                        } else if (options.applyConsumables() && !options.dryRun() && wantId != null) {
+                            ConsumableRequirement req = new ConsumableRequirement(
+                                SLOT_CREATE_FILTER, wantId, false, 1, null, true
+                            );
+                            int availableBefore = consumables.countAvailable(req);
+                            ItemStack taken = consumables.consume(req, 1);
+                            if (taken.isEmpty()) {
+                                missing.add(new ConfigDiff.MissingConsumable(req, availableBefore, 1));
+                            } else {
+                                ItemStack returned = ItemStack.EMPTY;
+                                if (curPhysical && !cur.isEmpty()) {
+                                    returned = cur.copyWithCount(1);
+                                    consumables.returnItem(returned);
+                                }
+                                ReflectiveBridge.invokeAny(filter, "setFilter", want.copyWithCount(1));
+                                consumables.recordDelta(new ConsumedDelta(
+                                    SLOT_CREATE_FILTER,
+                                    taken.copyWithCount(1),
+                                    returned
+                                ));
+                                modified = true;
+                            }
+                        }
+                    } else {
+                        // Target wants empty or a pure virtual ghost item; refund any seated physical FilterItem first.
+                        if (curPhysical && !cur.isEmpty() && !options.dryRun()) {
+                            ItemStack returned = cur.copyWithCount(1);
+                            consumables.returnItem(returned);
+                            consumables.recordDelta(new ConsumedDelta(
+                                SLOT_CREATE_FILTER,
+                                ItemStack.EMPTY,
+                                returned
+                            ));
+                        }
+                        ReflectiveBridge.invokeAny(filter, "setFilter", want);
+                        modified = true;
+                    }
                 }
             }
         }
@@ -321,12 +427,61 @@ public final class CreateConfigAdapter implements IConfigAdapter {
         if (!comparedAny) {
             return ApplyResult.incompatible("Create block lacks matching behaviour");
         }
-        if (!modified) {
+        if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("Create configuration unchanged");
         }
-        ReflectiveBridge.invoke(be, "sendData");
-        markDirtyAndSync(ctx);
-        return ApplyResult.success(previous, "Applied Create configuration");
+        if (modified) {
+            ReflectiveBridge.invoke(be, "sendData");
+            markDirtyAndSync(ctx);
+        }
+        if (!missing.isEmpty()) {
+            return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied Create config (missing filter item)");
+        }
+        return ApplyResult.success(previous, consumables.recordedDeltas(), "Applied Create configuration");
+    }
+
+    @Override
+    public List<ItemStack> extractConsumablesForUndo(BrushContext ctx, List<ConsumedDelta> deltas) {
+        BlockEntity be = ctx.blockEntity();
+        if (be == null || deltas == null || deltas.isEmpty()) {
+            return List.of();
+        }
+        Object filter = getBehaviour(be, CLS_FILTER_TYPE);
+        if (filter == null) {
+            return List.of();
+        }
+        List<ItemStack> out = new ArrayList<>();
+        for (ConsumedDelta delta : deltas) {
+            if (!SLOT_CREATE_FILTER.equals(delta.slotKey()) || !delta.hasInsertedItem()) {
+                continue;
+            }
+            ItemStack cur = ReflectiveBridge.invoke(filter, "getFilter").orElse(null) instanceof ItemStack s
+                ? ReflectiveBridge.stripToGhost(s)
+                : ItemStack.EMPTY;
+            ResourceLocation wantId = ReflectiveBridge.itemId(delta.removedFromPlayer());
+            if (isPhysicalFilterItem(cur) && wantId != null && wantId.equals(ReflectiveBridge.itemId(cur))) {
+                out.add(cur.copyWithCount(1));
+                ReflectiveBridge.invokeAny(filter, "setFilter", ItemStack.EMPTY);
+            }
+        }
+        if (!out.isEmpty()) {
+            ReflectiveBridge.invoke(be, "sendData");
+            markDirtyAndSync(ctx);
+        }
+        return out;
+    }
+
+    static boolean isPhysicalFilterItem(@Nullable ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return false;
+        }
+        if (ReflectiveBridge.isInstance(stack.getItem(), CLS_FILTER_ITEM)) {
+            return true;
+        }
+        ResourceLocation id = ReflectiveBridge.itemId(stack);
+        return id != null
+            && "create".equals(id.getNamespace())
+            && KNOWN_CREATE_FILTER_PATHS.contains(id.getPath());
     }
 
     private static @Nullable Object getLinkBehaviour(BlockEntity be) {
