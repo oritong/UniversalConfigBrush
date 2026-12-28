@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:item/handheld",
+  "textures": {
+    "layer0": "config_brush:item/universal_config_brush_preset_1"
+  }
+}

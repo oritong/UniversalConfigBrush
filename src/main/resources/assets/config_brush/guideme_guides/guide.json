@@ -1,0 +1,21 @@
+{
+  "item_settings": {
+    "display_name": {
+      "type": "translatable",
+      "translate": "guide.config_brush.name"
+    },
+    "tooltip_lines": [
+      {
+        "type": "translatable",
+        "translate": "guide.config_brush.tooltip",
+        "color": "gray"
+      }
+    ]
+  },
+  "custom_colors": {
+    "config_brush:accent": {
+      "light_mode": "#1a7f8e",
+      "dark_mode": "#4cd3e8"
+    }
+  }
+}

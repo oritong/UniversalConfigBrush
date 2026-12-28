@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.oritong.configbrush.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "mixins.config_brush.refmap.json",
+  "mixins": [],
+  "client": [
+    "MouseHandlerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

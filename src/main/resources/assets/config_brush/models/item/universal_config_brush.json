@@ -1,0 +1,62 @@
+{
+  "parent": "minecraft:item/handheld",
+  "textures": {
+    "layer0": "config_brush:item/universal_config_brush_empty"
+  },
+  "overrides": [
+    {
+      "predicate": {
+        "config_brush:brush_state": 1.0
+      },
+      "model": "config_brush:item/universal_config_brush_filled"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 2.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_0"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 3.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_1"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 4.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_2"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 5.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_3"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 6.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_4"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 7.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_5"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 8.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_6"
+    },
+    {
+      "predicate": {
+        "config_brush:brush_state": 9.0
+      },
+      "model": "config_brush:item/universal_config_brush_preset_7"
+    }
+  ]
+}
