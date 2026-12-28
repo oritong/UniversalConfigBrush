@@ -7,7 +7,9 @@ import com.oritong.configbrush.api.BrushContext;
 import com.oritong.configbrush.api.ConfigDiff;
 import com.oritong.configbrush.api.IConfigAdapter;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -21,15 +23,14 @@ import java.util.Optional;
 /**
  * Native soft-compat adapter for Flux Networks 1.21.1 ({@code TileFluxDevice}).
  *
- * <p>Supports pure virtual configs:
+ * <p>Supports pure virtual configs with verified read-back on every write:
  * <ul>
- *   <li>Network ID ({@code getNetworkID / setConnectionOwner / connectToNetwork})</li>
- *   <li>Transfer limit ({@code getRawLimit / setLimit})</li>
- *   <li>Priority ({@code getRawPriority / setPriority})</li>
- *   <li>Disable/ignore limit ({@code getDisableLimit / setDisableLimit})</li>
- *   <li>Surge mode ({@code getSurgeMode / setSurgeMode})</li>
- *   <li>Chunk loading ({@code isForcedLoading / setForcedLoading}), gated by permission level &gt;= 2
- *       or {@code canPlayerAccess(player)}</li>
+ *   <li>Network ID</li>
+ *   <li>Transfer limit</li>
+ *   <li>Priority</li>
+ *   <li>Disable/ignore limit</li>
+ *   <li>Surge mode</li>
+ *   <li>Chunk loading (gated by permission level &gt;= 2 or {@code canPlayerAccess(player)})</li>
  * </ul>
  */
 public final class FluxNetworksAdapter implements IConfigAdapter {
@@ -68,12 +69,12 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
 
-        int netId = ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1);
-        long limit = ReflectiveBridge.asLong(ReflectiveBridge.invoke(be, "getRawLimit").orElse(0L), 0L);
-        int priority = ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getRawPriority").orElse(0), 0);
-        boolean disableLimit = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getDisableLimit").orElse(false), false);
-        boolean surgeMode = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getSurgeMode").orElse(false), false);
-        boolean forcedLoading = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isForcedLoading").orElse(false), false);
+        int netId = readNetworkId(be);
+        long limit = readLimit(be);
+        int priority = readPriority(be);
+        boolean disableLimit = readDisableLimit(be);
+        boolean surgeMode = readSurgeMode(be);
+        boolean forcedLoading = readForcedLoading(be);
 
         payload.putInt(KEY_NETWORK_ID, netId);
         payload.putLong(KEY_LIMIT, limit);
@@ -117,28 +118,28 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
 
         if (payload.contains(KEY_NETWORK_ID)) {
             comparedAny = true;
-            compareInt(changes, "network", ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1), payload.getInt(KEY_NETWORK_ID));
+            compareInt(changes, "network", readNetworkId(be), payload.getInt(KEY_NETWORK_ID));
         }
         if (payload.contains(KEY_LIMIT)) {
             comparedAny = true;
-            compareLong(changes, "limit", ReflectiveBridge.asLong(ReflectiveBridge.invoke(be, "getRawLimit").orElse(0L), 0L), payload.getLong(KEY_LIMIT));
+            compareLong(changes, "limit", readLimit(be), payload.getLong(KEY_LIMIT));
         }
         if (payload.contains(KEY_PRIORITY)) {
             comparedAny = true;
-            compareInt(changes, "priority", ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getRawPriority").orElse(0), 0), payload.getInt(KEY_PRIORITY));
+            compareInt(changes, "priority", readPriority(be), payload.getInt(KEY_PRIORITY));
         }
         if (payload.contains(KEY_DISABLE_LIMIT)) {
             comparedAny = true;
-            compareBool(changes, "disable_limit", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getDisableLimit").orElse(false), false), payload.getBoolean(KEY_DISABLE_LIMIT));
+            compareBool(changes, "disable_limit", readDisableLimit(be), payload.getBoolean(KEY_DISABLE_LIMIT));
         }
         if (payload.contains(KEY_SURGE_MODE)) {
             comparedAny = true;
-            compareBool(changes, "surge_mode", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getSurgeMode").orElse(false), false), payload.getBoolean(KEY_SURGE_MODE));
+            compareBool(changes, "surge_mode", readSurgeMode(be), payload.getBoolean(KEY_SURGE_MODE));
         }
 
         if (payload.contains(KEY_FORCED_LOADING) && canToggleChunkLoad(be, ctx.player())) {
             comparedAny = true;
-            compareBool(changes, "chunk_load", ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isForcedLoading").orElse(false), false), payload.getBoolean(KEY_FORCED_LOADING));
+            compareBool(changes, "chunk_load", readForcedLoading(be), payload.getBoolean(KEY_FORCED_LOADING));
         }
 
         if (!comparedAny) {
@@ -175,51 +176,47 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
             return ApplyResult.incompatible("Flux device blueprint has no recognized fields");
         }
 
-        int wantNet = payload.getInt(KEY_NETWORK_ID);
-        int curNet = ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1);
-        if (payload.contains(KEY_NETWORK_ID) && curNet != wantNet) {
-            ReflectiveBridge.invokeAny(be, "connectToNetwork", wantNet);
-            if (ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1) != wantNet) {
-                ReflectiveBridge.invokeAny(be, "setNetworkID", wantNet);
-            }
-            if (ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1) != wantNet) {
-                ReflectiveBridge.setField(be, "mNetworkID", wantNet);
-            }
-            if (ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1) == wantNet) {
+        HolderLookup.Provider registries = ctx.level().registryAccess();
+
+        if (payload.contains(KEY_NETWORK_ID)) {
+            int wantNet = payload.getInt(KEY_NETWORK_ID);
+            if (readNetworkId(be) != wantNet && writeNetworkId(be, wantNet, registries)) {
                 modified = true;
             }
         }
 
-        long wantLimit = payload.getLong(KEY_LIMIT);
-        if (payload.contains(KEY_LIMIT) && ReflectiveBridge.asLong(ReflectiveBridge.invoke(be, "getRawLimit").orElse(0L), 0L) != wantLimit) {
-            ReflectiveBridge.invokeAny(be, "setLimit", wantLimit);
-            modified = true;
+        if (payload.contains(KEY_LIMIT)) {
+            long wantLimit = payload.getLong(KEY_LIMIT);
+            if (readLimit(be) != wantLimit && writeLimit(be, wantLimit, registries)) {
+                modified = true;
+            }
         }
 
-        int wantPriority = payload.getInt(KEY_PRIORITY);
-        if (payload.contains(KEY_PRIORITY) && ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getRawPriority").orElse(0), 0) != wantPriority) {
-            ReflectiveBridge.invokeAny(be, "setPriority", wantPriority);
-            modified = true;
+        if (payload.contains(KEY_PRIORITY)) {
+            int wantPriority = payload.getInt(KEY_PRIORITY);
+            if (readPriority(be) != wantPriority && writePriority(be, wantPriority, registries)) {
+                modified = true;
+            }
         }
 
-        boolean wantDisable = payload.getBoolean(KEY_DISABLE_LIMIT);
-        if (payload.contains(KEY_DISABLE_LIMIT) && ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getDisableLimit").orElse(false), false) != wantDisable) {
-            ReflectiveBridge.invokeAny(be, "setDisableLimit", wantDisable);
-            modified = true;
+        if (payload.contains(KEY_DISABLE_LIMIT)) {
+            boolean wantDisable = payload.getBoolean(KEY_DISABLE_LIMIT);
+            if (readDisableLimit(be) != wantDisable && writeDisableLimit(be, wantDisable, registries)) {
+                modified = true;
+            }
         }
 
-        boolean wantSurge = payload.getBoolean(KEY_SURGE_MODE);
-        if (payload.contains(KEY_SURGE_MODE) && ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getSurgeMode").orElse(false), false) != wantSurge) {
-            ReflectiveBridge.invokeAny(be, "setSurgeMode", wantSurge);
-            modified = true;
+        if (payload.contains(KEY_SURGE_MODE)) {
+            boolean wantSurge = payload.getBoolean(KEY_SURGE_MODE);
+            if (readSurgeMode(be) != wantSurge && writeSurgeMode(be, wantSurge, registries)) {
+                modified = true;
+            }
         }
 
         // Security check: chunk loading only applied when player has OP or verified network access.
         if (payload.contains(KEY_FORCED_LOADING) && canToggleChunkLoad(be, ctx.player())) {
             boolean wantForce = payload.getBoolean(KEY_FORCED_LOADING);
-            boolean curForce = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isForcedLoading").orElse(false), false);
-            if (curForce != wantForce) {
-                ReflectiveBridge.invokeAny(be, "setForcedLoading", wantForce);
+            if (readForcedLoading(be) != wantForce && writeForcedLoading(be, wantForce, registries)) {
                 modified = true;
             }
         }
@@ -228,8 +225,188 @@ public final class FluxNetworksAdapter implements IConfigAdapter {
             return ApplyResult.noChange("Flux device unchanged");
         }
         ReflectiveBridge.invoke(be, "markFullUpdate");
+        ReflectiveBridge.invoke(be, "sendPackets");
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Flux Networks configuration");
+    }
+
+    private static int readNetworkId(BlockEntity be) {
+        return ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getNetworkID").orElse(-1), -1);
+    }
+
+    private static long readLimit(BlockEntity be) {
+        return ReflectiveBridge.asLong(ReflectiveBridge.invoke(be, "getRawLimit").orElse(0L), 0L);
+    }
+
+    private static int readPriority(BlockEntity be) {
+        return ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getRawPriority").orElse(0), 0);
+    }
+
+    private static boolean readDisableLimit(BlockEntity be) {
+        return ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getDisableLimit").orElse(false), false);
+    }
+
+    private static boolean readSurgeMode(BlockEntity be) {
+        return ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "getSurgeMode").orElse(false), false);
+    }
+
+    private static boolean readForcedLoading(BlockEntity be) {
+        return ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isForcedLoading").orElse(false), false);
+    }
+
+    private static boolean writeNetworkId(BlockEntity be, int want, HolderLookup.Provider registries) {
+        ReflectiveBridge.invokeAny(be, "connectToNetwork", want);
+        if (readNetworkId(be) == want) return true;
+        ReflectiveBridge.invokeAny(be, "setNetworkID", want);
+        if (readNetworkId(be) == want) return true;
+        ReflectiveBridge.setField(be, "mNetworkID", want);
+        if (readNetworkId(be) == want) return true;
+        writeFluxNbtKey(be, registries, new String[]{"networkID", "networkId", "mNetworkID"}, tag -> tag.putInt("networkID", want), want);
+        return readNetworkId(be) == want;
+    }
+
+    private static boolean writeLimit(BlockEntity be, long want, HolderLookup.Provider registries) {
+        for (String method : new String[]{"setLimit", "setRawLimit", "setTransferLimit"}) {
+            ReflectiveBridge.invokeAny(be, method, want);
+            if (readLimit(be) == want) return true;
+        }
+        for (String field : new String[]{"mLimit", "limit", "transferLimit"}) {
+            if (ReflectiveBridge.setField(be, field, want) && readLimit(be) == want) {
+                return true;
+            }
+        }
+        patchFluxNbtLong(be, registries, new String[]{"limit", "mLimit", "transferLimit"}, want);
+        return readLimit(be) == want;
+    }
+
+    private static boolean writePriority(BlockEntity be, int want, HolderLookup.Provider registries) {
+        for (String method : new String[]{"setPriority", "setRawPriority"}) {
+            ReflectiveBridge.invokeAny(be, method, want);
+            if (readPriority(be) == want) return true;
+        }
+        for (String field : new String[]{"mPriority", "priority"}) {
+            if (ReflectiveBridge.setField(be, field, want) && readPriority(be) == want) {
+                return true;
+            }
+        }
+        patchFluxNbtInt(be, registries, new String[]{"priority", "mPriority"}, want);
+        return readPriority(be) == want;
+    }
+
+    private static boolean writeDisableLimit(BlockEntity be, boolean want, HolderLookup.Provider registries) {
+        ReflectiveBridge.invokeAny(be, "setDisableLimit", want);
+        if (readDisableLimit(be) == want) return true;
+        for (String field : new String[]{"mDisableLimit", "disableLimit"}) {
+            if (ReflectiveBridge.setField(be, field, want) && readDisableLimit(be) == want) {
+                return true;
+            }
+        }
+        patchFluxNbtBoolean(be, registries, new String[]{"disableLimit", "mDisableLimit"}, want);
+        return readDisableLimit(be) == want;
+    }
+
+    private static boolean writeSurgeMode(BlockEntity be, boolean want, HolderLookup.Provider registries) {
+        ReflectiveBridge.invokeAny(be, "setSurgeMode", want);
+        if (readSurgeMode(be) == want) return true;
+        for (String field : new String[]{"mSurgeMode", "surgeMode"}) {
+            if (ReflectiveBridge.setField(be, field, want) && readSurgeMode(be) == want) {
+                return true;
+            }
+        }
+        patchFluxNbtBoolean(be, registries, new String[]{"surgeMode", "mSurgeMode"}, want);
+        return readSurgeMode(be) == want;
+    }
+
+    private static boolean writeForcedLoading(BlockEntity be, boolean want, HolderLookup.Provider registries) {
+        ReflectiveBridge.invokeAny(be, "setForcedLoading", want);
+        if (readForcedLoading(be) == want) return true;
+        for (String field : new String[]{"mForcedLoading", "forcedLoading"}) {
+            if (ReflectiveBridge.setField(be, field, want) && readForcedLoading(be) == want) {
+                return true;
+            }
+        }
+        patchFluxNbtBoolean(be, registries, new String[]{"forcedLoading", "mForcedLoading"}, want);
+        return readForcedLoading(be) == want;
+    }
+
+    private static void patchFluxNbtLong(BlockEntity be, HolderLookup.Provider registries, String[] candidates, long value) {
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full == null) return;
+        CompoundTag patch = new CompoundTag();
+        String key = findExistingKey(full, candidates);
+        if (key != null) {
+            patch.putLong(key, value);
+        } else if (full.contains("FluxData", Tag.TAG_COMPOUND)) {
+            CompoundTag sub = full.getCompound("FluxData").copy();
+            String subKey = findExistingKey(sub, candidates);
+            sub.putLong(subKey != null ? subKey : candidates[0], value);
+            patch.put("FluxData", sub);
+        } else {
+            patch.putLong(candidates[0], value);
+        }
+        ReflectiveBridge.writeConfigDeltaNbt(be, patch, registries);
+    }
+
+    private static void patchFluxNbtInt(BlockEntity be, HolderLookup.Provider registries, String[] candidates, int value) {
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full == null) return;
+        CompoundTag patch = new CompoundTag();
+        String key = findExistingKey(full, candidates);
+        if (key != null) {
+            patch.putInt(key, value);
+        } else if (full.contains("FluxData", Tag.TAG_COMPOUND)) {
+            CompoundTag sub = full.getCompound("FluxData").copy();
+            String subKey = findExistingKey(sub, candidates);
+            sub.putInt(subKey != null ? subKey : candidates[0], value);
+            patch.put("FluxData", sub);
+        } else {
+            patch.putInt(candidates[0], value);
+        }
+        ReflectiveBridge.writeConfigDeltaNbt(be, patch, registries);
+    }
+
+    private static void patchFluxNbtBoolean(BlockEntity be, HolderLookup.Provider registries, String[] candidates, boolean value) {
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full == null) return;
+        CompoundTag patch = new CompoundTag();
+        String key = findExistingKey(full, candidates);
+        if (key != null) {
+            patch.putBoolean(key, value);
+        } else if (full.contains("FluxData", Tag.TAG_COMPOUND)) {
+            CompoundTag sub = full.getCompound("FluxData").copy();
+            String subKey = findExistingKey(sub, candidates);
+            sub.putBoolean(subKey != null ? subKey : candidates[0], value);
+            patch.put("FluxData", sub);
+        } else {
+            patch.putBoolean(candidates[0], value);
+        }
+        ReflectiveBridge.writeConfigDeltaNbt(be, patch, registries);
+    }
+
+    private static void writeFluxNbtKey(
+        BlockEntity be,
+        HolderLookup.Provider registries,
+        String[] candidates,
+        java.util.function.Consumer<CompoundTag> defaultWriter,
+        int intValue
+    ) {
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full == null) return;
+        CompoundTag patch = new CompoundTag();
+        String key = findExistingKey(full, candidates);
+        if (key != null) {
+            patch.putInt(key, intValue);
+        } else {
+            defaultWriter.accept(patch);
+        }
+        ReflectiveBridge.writeConfigDeltaNbt(be, patch, registries);
+    }
+
+    private static String findExistingKey(CompoundTag tag, String[] candidates) {
+        for (String c : candidates) {
+            if (tag.contains(c)) return c;
+        }
+        return null;
     }
 
     private static boolean canAccess(BlockEntity be, Player player) {

@@ -34,7 +34,9 @@ public final class PneumaticCraftConfigAdapter implements IConfigAdapter {
     private static final String UPGRADE_PREFIX = "pnc_upgrade";
     private static final String CLS_PNC_BE = "me.desht.pneumaticcraft.common.block.entity.AbstractPneumaticCraftBlockEntity";
     private static final Set<String> SAFE_KEYS = Set.of(
-        "redstoneMode", "SideConfig", "sideConfig", "Filter", "whitelist", "matchMeta", "matchNBT"
+        "Redstone", "redstoneMode", "RedstoneMode",
+        "SideConfig", "sideConfig", "SideConfiguration", "sideConfiguration",
+        "Filter", "whitelist", "matchMeta", "matchNBT"
     );
 
     @Override

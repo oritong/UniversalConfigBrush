@@ -12,11 +12,18 @@ import com.oritong.configbrush.api.IConsumableProvider;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import com.oritong.configbrush.compat.modded.util.UpgradeSyncHelper;
 import net.minecraft.core.Direction;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -27,12 +34,15 @@ import java.util.Set;
 
 /**
  * Soft-compat adapter for Pipez 1.21.1 ({@code de.maxhenkel.pipez.blocks.tileentity.PipeLogicTileEntity}).
- * Supports redstone mode, distribution mode, ghost item/tag filter list, and physical upgrade deduction/undo.
+ * Supports physical upgrade deduction/undo AND syncs virtual redstone/distribution/filter
+ * {@link DataComponentPatch} stored inside the upgrade {@link ItemStack} (as well as legacy
+ * pipe-level NBT fallback).
  */
 public final class PipezConfigAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "pipez");
     private static final String UPGRADE_SLOT = "pipez_upgrade";
     private static final String CLS_PIPE_LOGIC = "de.maxhenkel.pipez.blocks.tileentity.PipeLogicTileEntity";
+    private static final String KEY_UPGRADE_COMPONENTS = "upgrade_components";
 
     private static final Set<String> SAFE_KEYS = Set.of(
         "RedstoneMode", "Distribution", "FilterMode", "Filters", "Whitelist", "Invert"
@@ -58,6 +68,7 @@ public final class PipezConfigAdapter implements IConfigAdapter {
         BlockEntity be = ctx.blockEntity();
         if (be == null || !supports(ctx)) return Optional.empty();
 
+        HolderLookup.Provider registries = ctx.level().registryAccess();
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
         List<ConsumableRequirement> consumables = new ArrayList<>();
@@ -68,7 +79,7 @@ public final class PipezConfigAdapter implements IConfigAdapter {
         }
 
         CompoundTag settings = new CompoundTag();
-        ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).ifPresent(full -> {
+        ReflectiveBridge.readConfigViewNbt(be, registries).ifPresent(full -> {
             for (String key : SAFE_KEYS) {
                 if (full.contains(key)) settings.put(key, full.get(key).copy());
             }
@@ -94,6 +105,11 @@ public final class PipezConfigAdapter implements IConfigAdapter {
                     payload.putString("upgrade_item", id.toString());
                     consumables.add(new ConsumableRequirement(UPGRADE_SLOT, id, false, 1, null, true));
                     summary.put("upgrade", id.getPath());
+                    Tag encodedComp = encodeUpgradeComponents(upg, registries);
+                    payload.put(KEY_UPGRADE_COMPONENTS, encodedComp != null ? encodedComp : new CompoundTag());
+                    if (encodedComp != null) {
+                        summary.put("filters", "configured");
+                    }
                 }
             }
         }
@@ -117,6 +133,7 @@ public final class PipezConfigAdapter implements IConfigAdapter {
         if (!isCompatibleTarget(ctx, data)) return ConfigDiff.incompatible("Incompatible Pipez target");
         BlockEntity be = ctx.blockEntity();
         if (be == null) return ConfigDiff.incompatible("Not a Pipez pipe");
+        HolderLookup.Provider registries = ctx.level().registryAccess();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
         CompoundTag payload = data.virtualPayload();
@@ -128,15 +145,22 @@ public final class PipezConfigAdapter implements IConfigAdapter {
         }
         if (payload.contains("upgrade_item") && ctx.clickedFace() != null) {
             comparedAny = true;
-            if (options.applyConsumables()) {
-                ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
-                ItemStack cur = ReflectiveBridge.invokeAny(be, "getUpgradeItem", ctx.clickedFace()).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
-                ResourceLocation curId = ReflectiveBridge.itemId(cur);
-                if (wantId != null && !wantId.equals(curId)) {
-                    changes.add(new ConfigDiff.DiffEntry("upgrade", curId == null ? "none" : curId.getPath(), wantId.getPath()));
-                    ConsumableRequirement req = new ConsumableRequirement(UPGRADE_SLOT, wantId, false, 1, null, true);
-                    int avail = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode()).countAvailable(req);
-                    if (avail < 1) missing.add(new ConfigDiff.MissingConsumable(req, avail, 1));
+            ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
+            ItemStack cur = ReflectiveBridge.invokeAny(be, "getUpgradeItem", ctx.clickedFace()).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
+            ResourceLocation curId = ReflectiveBridge.itemId(cur);
+            if (options.applyConsumables() && wantId != null && !wantId.equals(curId)) {
+                changes.add(new ConfigDiff.DiffEntry("upgrade", curId == null ? "none" : curId.getPath(), wantId.getPath()));
+                ConsumableRequirement req = new ConsumableRequirement(UPGRADE_SLOT, wantId, false, 1, null, true);
+                int avail = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode()).countAvailable(req);
+                if (avail < 1) missing.add(new ConfigDiff.MissingConsumable(req, avail, 1));
+            }
+            if (payload.contains(KEY_UPGRADE_COMPONENTS)) {
+                Tag wantComp = payload.get(KEY_UPGRADE_COMPONENTS);
+                Tag curComp = !cur.isEmpty() ? encodeUpgradeComponents(cur, registries) : null;
+                boolean wantNonEmpty = wantComp != null && !(wantComp instanceof CompoundTag c && c.isEmpty());
+                boolean curNonEmpty = curComp != null && !(curComp instanceof CompoundTag c && c.isEmpty());
+                if (wantNonEmpty != curNonEmpty || (wantNonEmpty && !curComp.equals(wantComp))) {
+                    changes.add(new ConfigDiff.DiffEntry("upgrade_config", curNonEmpty ? "current" : "default", wantNonEmpty ? "blueprint" : "default"));
                 }
             }
         }
@@ -156,6 +180,7 @@ public final class PipezConfigAdapter implements IConfigAdapter {
         if (!isCompatibleTarget(ctx, data)) return ApplyResult.incompatible("Incompatible Pipez target");
         BlockEntity be = ctx.blockEntity();
         if (be == null) return ApplyResult.incompatible("Not a Pipez pipe");
+        HolderLookup.Provider registries = ctx.level().registryAccess();
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
@@ -173,16 +198,16 @@ public final class PipezConfigAdapter implements IConfigAdapter {
             }
             if (!patch.isEmpty()) {
                 comparedAny = true;
-                ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
+                ReflectiveBridge.writeConfigDeltaNbt(be, patch, registries);
                 modified = true;
             }
         }
 
         if (payload.contains("upgrade_item") && ctx.clickedFace() != null) {
             comparedAny = true;
+            Direction side = ctx.clickedFace();
+            ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
             if (options.applyConsumables() && !options.dryRun()) {
-                Direction side = ctx.clickedFace();
-                ResourceLocation wantId = ResourceLocation.tryParse(payload.getString("upgrade_item"));
                 ItemStack cur = ReflectiveBridge.invokeAny(be, "getUpgradeItem", side).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
                 if (UpgradeSyncHelper.syncSingleSlot(
                     UPGRADE_SLOT, wantId, cur, consumables,
@@ -190,6 +215,17 @@ public final class PipezConfigAdapter implements IConfigAdapter {
                     missing
                 )) {
                     modified = true;
+                }
+            }
+            // Apply virtual filter/redstone/distribution DataComponents onto the installed upgrade ItemStack
+            if (!options.dryRun() && payload.contains(KEY_UPGRADE_COMPONENTS)) {
+                ItemStack installed = ReflectiveBridge.invokeAny(be, "getUpgradeItem", side).orElse(null) instanceof ItemStack s ? s : ItemStack.EMPTY;
+                if (!installed.isEmpty() && wantId != null && wantId.equals(ReflectiveBridge.itemId(installed))) {
+                    ItemStack updated = installed.copy();
+                    if (applyUpgradeComponents(updated, payload.get(KEY_UPGRADE_COMPONENTS), registries)) {
+                        ReflectiveBridge.invokeAny(be, "setUpgradeItem", side, updated);
+                        modified = true;
+                    }
                 }
             }
         }
@@ -218,5 +254,65 @@ public final class PipezConfigAdapter implements IConfigAdapter {
         }
         if (!out.isEmpty()) markDirtyAndSync(ctx);
         return out;
+    }
+
+    private static boolean isPipezConfigComponent(DataComponentType<?> type) {
+        if (type == DataComponents.CUSTOM_DATA) {
+            return true;
+        }
+        ResourceLocation key = BuiltInRegistries.DATA_COMPONENT_TYPE.getKey(type);
+        return key != null && "pipez".equals(key.getNamespace());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> void putComponent(DataComponentPatch.Builder builder, DataComponentType<T> type, Object value) {
+        builder.set(type, (T) value);
+    }
+
+    private static DataComponentPatch extractPipezPatch(ItemStack upgrade) {
+        DataComponentPatch.Builder builder = DataComponentPatch.builder();
+        for (Map.Entry<DataComponentType<?>, Optional<?>> entry : upgrade.getComponentsPatch().entrySet()) {
+            if (!isPipezConfigComponent(entry.getKey())) continue;
+            Optional<?> val = entry.getValue();
+            if (val.isPresent()) {
+                putComponent(builder, entry.getKey(), val.get());
+            }
+        }
+        return builder.build();
+    }
+
+    private static @Nullable Tag encodeUpgradeComponents(ItemStack upgrade, HolderLookup.Provider registries) {
+        DataComponentPatch patch = extractPipezPatch(upgrade);
+        if (patch.isEmpty()) {
+            return null;
+        }
+        return DataComponentPatch.CODEC
+            .encodeStart(registries.createSerializationContext(NbtOps.INSTANCE), patch)
+            .result()
+            .orElse(null);
+    }
+
+    private static boolean applyUpgradeComponents(ItemStack upgrade, @Nullable Tag rawTag, HolderLookup.Provider registries) {
+        DataComponentPatch curPatch = extractPipezPatch(upgrade);
+        boolean wantEmpty = rawTag == null || (rawTag instanceof CompoundTag c && c.isEmpty());
+        if (wantEmpty) {
+            if (curPatch.isEmpty()) return false;
+            for (Map.Entry<DataComponentType<?>, Optional<?>> entry : curPatch.entrySet()) {
+                upgrade.remove(entry.getKey());
+            }
+            return true;
+        }
+        DataComponentPatch wantPatch = DataComponentPatch.CODEC
+            .parse(registries.createSerializationContext(NbtOps.INSTANCE), rawTag)
+            .result()
+            .orElse(null);
+        if (wantPatch == null || curPatch.equals(wantPatch)) {
+            return false;
+        }
+        for (Map.Entry<DataComponentType<?>, Optional<?>> entry : curPatch.entrySet()) {
+            upgrade.remove(entry.getKey());
+        }
+        upgrade.applyComponents(wantPatch);
+        return true;
     }
 }

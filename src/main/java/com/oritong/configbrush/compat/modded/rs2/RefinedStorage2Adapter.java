@@ -12,14 +12,18 @@ import com.oritong.configbrush.api.IConsumableProvider;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import com.oritong.configbrush.compat.modded.util.UpgradeSyncHelper;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -27,12 +31,13 @@ import java.util.Set;
 /**
  * Native soft-compat adapter for Refined Storage 2 (1.21.1, {@code com.refinedmods.refinedstorage}).
  *
- * <p>Supports Exporter, Importer, External Storage, and Interface block entities:
+ * <p>Supports Exporter, Importer, External Storage, Interface, Destructor, Constructor, and Detector:
  * <ul>
- *   <li>Virtual: redstone mode, priority, filter mode (ALLOW/BLOCK), fuzzy/exact matching,
- *       and whitelisted resource filter NBT keys (pure virtual, never copies physical inventories).</li>
- *   <li>Physical consumables (anti-dupe, real extraction on undo): upgrade cards
- *       (Speed, Stack, Regulator, Autocrafting, Fortune/Silk) via {@code UpgradeContainer}.</li>
+ *   <li>Virtual: RS2 2.0.x short NBT keys ({@code fm}, {@code rf}, {@code rm}, {@code sm}, {@code am},
+ *       {@code pr}, {@code flt}, {@code reg}, {@code mod}, {@code vis}) plus legacy long keys.
+ *       Pure virtual, never copies physical inventories.</li>
+ *   <li>Physical consumables (anti-dupe, real extraction on undo): upgrade cards via
+ *       {@code UpgradeContainer} discovered via method or reflective field scan.</li>
  * </ul>
  */
 public final class RefinedStorage2Adapter implements IConfigAdapter {
@@ -41,6 +46,9 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
 
     private static final String PKG_RS = "com.refinedmods.refinedstorage.";
     private static final Set<String> WHITELISTED_CONFIG_KEYS = Set.of(
+        // RS2 2.0.9 short NBT keys (fm=fuzzy, rf=resource filter, rm=redstone mode, sm=scheduling mode, etc.)
+        "fm", "rf", "rm", "sm", "am", "pr", "flt", "reg", "mod", "vis",
+        // Legacy / alternate RS2 keys
         "rs:redstone_mode",
         "rs:priority",
         "rs:filter_mode",
@@ -51,12 +59,12 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         "rs:export_resources",
         "rs:import_resources",
         "rs:filter",
-        "RedstoneMode",
-        "Priority",
-        "FilterMode",
-        "FuzzyMode",
-        "AccessType",
-        "SchedulingMode",
+        "RedstoneMode", "redstoneMode",
+        "Priority", "priority",
+        "FilterMode", "filterMode",
+        "FuzzyMode", "fuzzyMode",
+        "AccessType", "accessMode",
+        "SchedulingMode", "schedulingMode",
         "Filter"
     );
 
@@ -103,7 +111,8 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).ifPresent(full -> {
             for (String key : WHITELISTED_CONFIG_KEYS) {
                 if (full.contains(key)) {
-                    settings.put(key, full.get(key).copy());
+                    Tag tag = full.get(key);
+                    if (tag != null) settings.put(key, tag.copy());
                 }
             }
         });
@@ -151,7 +160,7 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
         boolean comparedAny = false;
 
-        if (payload.contains(KEY_SETTINGS)) {
+        if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
             CompoundTag wantSettings = payload.getCompound(KEY_SETTINGS);
             CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : wantSettings.getAllKeys()) {
@@ -163,7 +172,7 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_UPGRADES)) {
+        if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
             Container upgContainer = findUpgradeContainer(be);
             if (upgContainer != null) {
                 comparedAny = true;
@@ -208,15 +217,16 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
-        if (payload.contains(KEY_SETTINGS)) {
+        if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
             CompoundTag patch = new CompoundTag();
             CompoundTag want = payload.getCompound(KEY_SETTINGS);
             CompoundTag curFull = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
             for (String key : want.getAllKeys()) {
                 if (WHITELISTED_CONFIG_KEYS.contains(key) && curFull.contains(key)) {
                     comparedAny = true;
-                    if (!curFull.get(key).equals(want.get(key))) {
-                        patch.put(key, want.get(key).copy());
+                    Tag wantVal = want.get(key);
+                    if (wantVal != null && !curFull.get(key).equals(wantVal)) {
+                        patch.put(key, wantVal.copy());
                     }
                 }
             }
@@ -226,7 +236,7 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_UPGRADES)) {
+        if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
             Container upgContainer = findUpgradeContainer(be);
             if (upgContainer != null) {
                 comparedAny = true;
@@ -282,12 +292,35 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         return extracted;
     }
 
-    private static Container findUpgradeContainer(BlockEntity be) {
+    private static @Nullable Container findUpgradeContainer(BlockEntity be) {
         Object found = ReflectiveBridge.getField(be, "upgradeContainer")
+            .or(() -> ReflectiveBridge.getField(be, "upgrades"))
             .or(() -> ReflectiveBridge.invoke(be, "getUpgradeContainer"))
             .or(() -> ReflectiveBridge.invoke(be, "getUpgrades"))
             .orElse(null);
-        return found instanceof Container c ? c : null;
+        if (found instanceof Container c) {
+            return c;
+        }
+        // Fallback: scan superclass hierarchy for RS2 UpgradeContainer field
+        Class<?> cursor = be.getClass();
+        while (cursor != null && cursor != Object.class && cursor != BlockEntity.class) {
+            for (Field f : cursor.getDeclaredFields()) {
+                String fname = f.getName().toLowerCase(Locale.ROOT);
+                if (!fname.contains("upgrade") && !f.getType().getSimpleName().toLowerCase(Locale.ROOT).contains("upgrade")) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(be);
+                    if (val instanceof Container c) {
+                        return c;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            cursor = cursor.getSuperclass();
+        }
+        return null;
     }
 
     private static Map<ResourceLocation, Integer> readUpgrades(BlockEntity be) {

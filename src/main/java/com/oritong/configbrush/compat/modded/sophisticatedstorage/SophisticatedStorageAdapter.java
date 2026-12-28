@@ -80,31 +80,18 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
 
-        // 1. SettingsHandler (memory slots, item display, no-sort, slot locks)
+        // 1. SettingsHandler (always snapshot even when empty so undo can clear memory/locks cleanly)
         Object settingsHandler = ReflectiveBridge.invoke(wrapper, "getSettingsHandler").orElse(null);
         if (settingsHandler != null) {
-            Object rawSettings = ReflectiveBridge.invoke(settingsHandler, "getNbt").orElse(null);
-            if (rawSettings instanceof CompoundTag settingsTag && !settingsTag.isEmpty()) {
-                CompoundTag filtered = new CompoundTag();
-                for (String key : settingsTag.getAllKeys()) {
-                    if (SAFE_SETTINGS_KEYS.contains(key)) {
-                        Tag val = settingsTag.get(key);
-                        if (val != null) filtered.put(key, val.copy());
-                    }
-                }
-                if (!filtered.isEmpty()) {
-                    payload.put(KEY_SETTINGS, filtered);
-                    summary.put("settings", String.valueOf(filtered.size()));
-                }
+            CompoundTag filtered = readSafeSettings(settingsHandler);
+            payload.put(KEY_SETTINGS, filtered);
+            if (!filtered.isEmpty()) {
+                summary.put("settings", String.valueOf(filtered.size()));
             }
-            Class<?> memClass = ReflectiveBridge.findClass(CLS_MEMORY_CAT).orElse(null);
-            if (memClass != null) {
-                Object memOpt = ReflectiveBridge.invoke(
-                    settingsHandler, "getTypeCategory", new Class<?>[]{Class.class}, memClass
-                ).orElse(null);
-                Object memTagObj = memOpt != null ? ReflectiveBridge.invoke(memOpt, "serialize").orElse(null) : null;
-                if (memTagObj instanceof CompoundTag memTag && !memTag.isEmpty()) {
-                    payload.put(KEY_MEMORY, memTag.copy());
+            CompoundTag memTag = readMemoryTag(settingsHandler);
+            if (memTag != null) {
+                payload.put(KEY_MEMORY, memTag);
+                if (!memTag.isEmpty()) {
                     summary.put("memory", "configured");
                 }
             }
@@ -156,13 +143,26 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
         IConsumableProvider preview = IConsumableProvider.readOnlyPreview(ctx.player(), options.creativeMode());
         boolean comparedAny = false;
 
-        if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
-            comparedAny = true;
-            changes.add(new ConfigDiff.DiffEntry("storage_settings", "current", "blueprint"));
-        }
-        if (payload.contains(KEY_MEMORY, Tag.TAG_COMPOUND)) {
-            comparedAny = true;
-            changes.add(new ConfigDiff.DiffEntry("memory_slots", "current", "blueprint"));
+        Object settingsHandler = ReflectiveBridge.invoke(wrapper, "getSettingsHandler").orElse(null);
+        if (settingsHandler != null) {
+            if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
+                comparedAny = true;
+                CompoundTag curSettings = readSafeSettings(settingsHandler);
+                CompoundTag wantSettings = payload.getCompound(KEY_SETTINGS);
+                if (!curSettings.equals(wantSettings)) {
+                    changes.add(new ConfigDiff.DiffEntry("storage_settings", "current", "blueprint"));
+                }
+            }
+            if (payload.contains(KEY_MEMORY, Tag.TAG_COMPOUND)) {
+                CompoundTag curMem = readMemoryTag(settingsHandler);
+                if (curMem != null) {
+                    comparedAny = true;
+                    CompoundTag wantMem = payload.getCompound(KEY_MEMORY);
+                    if (!curMem.equals(wantMem)) {
+                        changes.add(new ConfigDiff.DiffEntry("memory_slots", curMem.isEmpty() ? "empty" : "configured", wantMem.isEmpty() ? "empty" : "blueprint"));
+                    }
+                }
+            }
         }
         if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
             Object upgradeHandler = ReflectiveBridge.invoke(wrapper, "getUpgradeHandler").orElse(null);
@@ -218,30 +218,47 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
             if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
                 Object rawObj = ReflectiveBridge.invoke(settingsHandler, "getNbt").orElse(null);
                 if (rawObj instanceof CompoundTag targetTag) {
+                    comparedAny = true;
                     CompoundTag want = payload.getCompound(KEY_SETTINGS);
-                    for (String key : want.getAllKeys()) {
-                        if (!SAFE_SETTINGS_KEYS.contains(key)) continue;
-                        comparedAny = true;
-                        Tag val = want.get(key);
-                        if (val != null && (!targetTag.contains(key) || !targetTag.get(key).equals(val))) {
-                            targetTag.put(key, val.copy());
-                            modified = true;
+                    boolean settingsChanged = false;
+                    for (String key : SAFE_SETTINGS_KEYS) {
+                        if (want.contains(key)) {
+                            Tag val = want.get(key);
+                            if (val != null && (!targetTag.contains(key) || !targetTag.get(key).equals(val))) {
+                                targetTag.put(key, val.copy());
+                                settingsChanged = true;
+                            }
+                        } else if (targetTag.contains(key)) {
+                            targetTag.remove(key);
+                            settingsChanged = true;
                         }
                     }
-                    if (modified) {
+                    if (settingsChanged) {
                         ReflectiveBridge.invoke(settingsHandler, "reloadFrom", new Class<?>[]{CompoundTag.class}, targetTag);
+                        modified = true;
                     }
                 }
             }
             if (payload.contains(KEY_MEMORY, Tag.TAG_COMPOUND)) {
-                Class<?> memClass = ReflectiveBridge.findClass(CLS_MEMORY_CAT).orElse(null);
-                if (memClass != null) {
-                    Object memCat = ReflectiveBridge.invoke(
-                        settingsHandler, "getTypeCategory", new Class<?>[]{Class.class}, memClass
-                    ).orElse(null);
-                    if (memCat != null) {
-                        comparedAny = true;
-                        ReflectiveBridge.invokeAny(memCat, "deserialize", payload.getCompound(KEY_MEMORY).copy());
+                Object memCat = getMemoryCategory(settingsHandler);
+                if (memCat != null) {
+                    comparedAny = true;
+                    CompoundTag curMem = readMemoryTag(settingsHandler);
+                    CompoundTag wantMem = payload.getCompound(KEY_MEMORY);
+                    if (curMem == null || !curMem.equals(wantMem)) {
+                        if (wantMem.isEmpty()) {
+                            // Clear memory category completely (critical for undo back to clean chest)
+                            ReflectiveBridge.invoke(memCat, "unselectAllSlots");
+                            ReflectiveBridge.invoke(memCat, "reset");
+                            ReflectiveBridge.invokeAny(memCat, "deserialize", new CompoundTag());
+                            Object rawObj = ReflectiveBridge.invoke(settingsHandler, "getNbt").orElse(null);
+                            if (rawObj instanceof CompoundTag targetTag && targetTag.contains("memory")) {
+                                targetTag.remove("memory");
+                                ReflectiveBridge.invoke(settingsHandler, "reloadFrom", new Class<?>[]{CompoundTag.class}, targetTag);
+                            }
+                        } else {
+                            ReflectiveBridge.invokeAny(memCat, "deserialize", wantMem.copy());
+                        }
                         modified = true;
                     }
                 }
@@ -305,6 +322,35 @@ public final class SophisticatedStorageAdapter implements IConfigAdapter {
             markDirtyAndSync(ctx);
         }
         return extracted;
+    }
+
+    private static CompoundTag readSafeSettings(Object settingsHandler) {
+        CompoundTag filtered = new CompoundTag();
+        Object rawSettings = ReflectiveBridge.invoke(settingsHandler, "getNbt").orElse(null);
+        if (rawSettings instanceof CompoundTag settingsTag) {
+            for (String key : SAFE_SETTINGS_KEYS) {
+                if (settingsTag.contains(key)) {
+                    Tag val = settingsTag.get(key);
+                    if (val != null) filtered.put(key, val.copy());
+                }
+            }
+        }
+        return filtered;
+    }
+
+    private static @Nullable Object getMemoryCategory(Object settingsHandler) {
+        Class<?> memClass = ReflectiveBridge.findClass(CLS_MEMORY_CAT).orElse(null);
+        if (memClass == null) return null;
+        return ReflectiveBridge.invoke(
+            settingsHandler, "getTypeCategory", new Class<?>[]{Class.class}, memClass
+        ).orElse(null);
+    }
+
+    private static @Nullable CompoundTag readMemoryTag(Object settingsHandler) {
+        Object memCat = getMemoryCategory(settingsHandler);
+        if (memCat == null) return null;
+        Object memTagObj = ReflectiveBridge.invoke(memCat, "serialize").orElse(null);
+        return memTagObj instanceof CompoundTag memTag ? memTag.copy() : new CompoundTag();
     }
 
     private static Map<ResourceLocation, Integer> readUpgrades(@Nullable Object upgradeHandler) {

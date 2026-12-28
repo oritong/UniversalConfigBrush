@@ -7,9 +7,12 @@ import com.oritong.configbrush.api.BrushContext;
 import com.oritong.configbrush.api.ConfigDiff;
 import com.oritong.configbrush.api.IConfigAdapter;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -22,7 +25,8 @@ import java.util.Optional;
  *
  * <p>Supports:
  * <ul>
- *   <li>Reactor Control Rod ({@code ReactorControlRodEntity}): insertion percentage (0..100).</li>
+ *   <li>Reactor Control Rod ({@code ReactorControlRodEntity}): insertion percentage (0..100) and
+ *       optional rod name via reflection or {@code zcvase_payload} NBT.</li>
  *   <li>Reactor Solid/Fluid Access Ports and Turbine Fluid Ports: {@code IoDirection} (Input/Output).</li>
  * </ul>
  */
@@ -33,13 +37,17 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
     private static final String CLS_SOLID_PORT = "it.zerono.mods.extremereactors.gamecontent.multiblock.reactor.part.ReactorSolidAccessPortEntity";
     private static final String CLS_FLUID_PORT = "it.zerono.mods.extremereactors.gamecontent.multiblock.reactor.part.ReactorFluidAccessPortEntity";
     private static final String CLS_TURBINE_FLUID_PORT = "it.zerono.mods.extremereactors.gamecontent.multiblock.turbine.part.TurbineFluidPortEntity";
-    private static final String CLS_IO_ENTITY = "it.zerono.mods.zerocore.lib.block.multiblock.IMultiblockPart";
 
     private static final String KEY_KIND = "kind";
     private static final String KIND_ROD = "control_rod";
     private static final String KIND_PORT = "io_port";
     private static final String KEY_INSERTION = "insertion";
+    private static final String KEY_ROD_NAME = "rod_name";
     private static final String KEY_IO_DIR = "io_direction";
+
+    private static final String NBT_ZCVASE_PAYLOAD = "zcvase_payload";
+    private static final String NBT_ROD_INSERTION = "rodInsertion";
+    private static final String NBT_ROD_NAME = "rodName";
 
     @Override
     public ResourceLocation id() {
@@ -90,12 +98,20 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
         Map<String, String> summary = new LinkedHashMap<>();
 
         if (ReflectiveBridge.isInstance(be, CLS_CONTROL_ROD)) {
-            Optional<Object> levelObj = ReflectiveBridge.invoke(be, "getControlRodInsertion");
-            if (levelObj.isPresent()) {
-                int clamped = Math.max(0, Math.min(100, ReflectiveBridge.asInt(levelObj.get(), 0)));
+            HolderLookup.Provider registries = ctx.level().registryAccess();
+            Integer insertion = readRodInsertion(be, registries);
+            if (insertion != null) {
+                int clamped = Math.max(0, Math.min(100, insertion));
                 payload.putString(KEY_KIND, KIND_ROD);
                 payload.putInt(KEY_INSERTION, clamped);
                 summary.put("insertion", clamped + "%");
+                String rodName = readRodName(be, registries);
+                if (rodName != null) {
+                    payload.putString(KEY_ROD_NAME, rodName);
+                    if (!rodName.isEmpty()) {
+                        summary.put("name", rodName);
+                    }
+                }
             }
         } else if (isIoPort(be)) {
             Object dirObj = ReflectiveBridge.invoke(be, "getIoDirection").orElse(null);
@@ -137,10 +153,22 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
             if (!payload.contains(KEY_INSERTION)) {
                 return ConfigDiff.incompatible("Missing control rod insertion setting");
             }
-            int cur = Math.max(0, Math.min(100, ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getControlRodInsertion").orElse(0), 0)));
+            HolderLookup.Provider registries = ctx.level().registryAccess();
+            Integer curOpt = readRodInsertion(be, registries);
+            if (curOpt == null) {
+                return ConfigDiff.incompatible("Target control rod insertion unavailable");
+            }
+            int cur = Math.max(0, Math.min(100, curOpt));
             int want = Math.max(0, Math.min(100, payload.getInt(KEY_INSERTION)));
             if (cur != want) {
                 changes.add(new ConfigDiff.DiffEntry("insertion", cur + "%", want + "%"));
+            }
+            if (payload.contains(KEY_ROD_NAME)) {
+                String curName = readRodName(be, registries);
+                String wantName = payload.getString(KEY_ROD_NAME);
+                if (curName != null && !curName.equals(wantName)) {
+                    changes.add(new ConfigDiff.DiffEntry("rod_name", curName, wantName));
+                }
             }
         } else if (KIND_PORT.equals(kind) && isIoPort(be)) {
             if (!payload.contains(KEY_IO_DIR)) {
@@ -182,11 +210,26 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
             if (!payload.contains(KEY_INSERTION)) {
                 return ApplyResult.incompatible("Missing control rod insertion setting");
             }
-            int cur = Math.max(0, Math.min(100, ReflectiveBridge.asInt(ReflectiveBridge.invoke(be, "getControlRodInsertion").orElse(0), 0)));
+            HolderLookup.Provider registries = ctx.level().registryAccess();
+            Integer curOpt = readRodInsertion(be, registries);
+            if (curOpt == null) {
+                return ApplyResult.incompatible("Target control rod insertion unavailable");
+            }
+            int cur = Math.max(0, Math.min(100, curOpt));
             int want = Math.max(0, Math.min(100, payload.getInt(KEY_INSERTION)));
             if (cur != want) {
-                ReflectiveBridge.invokeAny(be, "setControlRodInsertion", (byte) want);
-                modified = true;
+                if (writeRodInsertion(be, want, registries)) {
+                    modified = true;
+                }
+            }
+            if (payload.contains(KEY_ROD_NAME)) {
+                String curName = readRodName(be, registries);
+                String wantName = payload.getString(KEY_ROD_NAME);
+                if (curName != null && !curName.equals(wantName)) {
+                    if (writeRodName(be, wantName, registries)) {
+                        modified = true;
+                    }
+                }
             }
         } else if (KIND_PORT.equals(kind) && isIoPort(be)) {
             if (!payload.contains(KEY_IO_DIR)) {
@@ -214,6 +257,94 @@ public final class ExtremeReactorsAdapter implements IConfigAdapter {
         }
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Extreme Reactors configuration");
+    }
+
+    private static @Nullable Integer readRodInsertion(BlockEntity be, HolderLookup.Provider registries) {
+        Optional<Object> levelObj = ReflectiveBridge.invoke(be, "getControlRodInsertion")
+            .or(() -> ReflectiveBridge.invoke(be, "getInsertionRatio"))
+            .or(() -> ReflectiveBridge.invoke(be, "getInsertionPercentage"));
+        if (levelObj.isPresent() && levelObj.get() instanceof Number n) {
+            return n.intValue();
+        }
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full != null) {
+            if (full.contains(NBT_ZCVASE_PAYLOAD, Tag.TAG_COMPOUND)) {
+                CompoundTag zc = full.getCompound(NBT_ZCVASE_PAYLOAD);
+                if (zc.contains(NBT_ROD_INSERTION)) {
+                    return zc.getInt(NBT_ROD_INSERTION);
+                }
+            }
+            if (full.contains(NBT_ROD_INSERTION)) {
+                return full.getInt(NBT_ROD_INSERTION);
+            }
+        }
+        return null;
+    }
+
+    private static boolean writeRodInsertion(BlockEntity be, int want, HolderLookup.Provider registries) {
+        ReflectiveBridge.invokeAny(be, "setControlRodInsertion", (byte) want);
+        Integer after = readRodInsertion(be, registries);
+        if (after != null && after == want) {
+            return true;
+        }
+        ReflectiveBridge.invokeAny(be, "setInsertionRatio", (byte) want);
+        after = readRodInsertion(be, registries);
+        if (after != null && after == want) {
+            return true;
+        }
+        ReflectiveBridge.invokeAny(be, "setInsertionPercentage", want);
+        after = readRodInsertion(be, registries);
+        if (after != null && after == want) {
+            return true;
+        }
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full != null) {
+            CompoundTag patch = new CompoundTag();
+            if (full.contains(NBT_ZCVASE_PAYLOAD, Tag.TAG_COMPOUND)) {
+                CompoundTag zc = full.getCompound(NBT_ZCVASE_PAYLOAD).copy();
+                zc.putByte(NBT_ROD_INSERTION, (byte) want);
+                patch.put(NBT_ZCVASE_PAYLOAD, zc);
+            } else {
+                patch.putByte(NBT_ROD_INSERTION, (byte) want);
+            }
+            ReflectiveBridge.writeConfigDeltaNbt(be, patch, registries);
+            after = readRodInsertion(be, registries);
+            return after != null && after == want;
+        }
+        return false;
+    }
+
+    private static @Nullable String readRodName(BlockEntity be, HolderLookup.Provider registries) {
+        Optional<Object> nameObj = ReflectiveBridge.invoke(be, "getName");
+        if (nameObj.isPresent() && nameObj.get() instanceof String s) {
+            return s;
+        }
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full != null && full.contains(NBT_ZCVASE_PAYLOAD, Tag.TAG_COMPOUND)) {
+            CompoundTag zc = full.getCompound(NBT_ZCVASE_PAYLOAD);
+            if (zc.contains(NBT_ROD_NAME, Tag.TAG_STRING)) {
+                return zc.getString(NBT_ROD_NAME);
+            }
+        }
+        return null;
+    }
+
+    private static boolean writeRodName(BlockEntity be, String wantName, HolderLookup.Provider registries) {
+        ReflectiveBridge.invokeAny(be, "setName", wantName);
+        String after = readRodName(be, registries);
+        if (wantName.equals(after)) {
+            return true;
+        }
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, registries).orElse(null);
+        if (full != null && full.contains(NBT_ZCVASE_PAYLOAD, Tag.TAG_COMPOUND)) {
+            CompoundTag zc = full.getCompound(NBT_ZCVASE_PAYLOAD).copy();
+            zc.putString(NBT_ROD_NAME, wantName);
+            CompoundTag patch = new CompoundTag();
+            patch.put(NBT_ZCVASE_PAYLOAD, zc);
+            ReflectiveBridge.writeConfigDeltaNbt(be, patch, registries);
+            return wantName.equals(readRodName(be, registries));
+        }
+        return false;
     }
 
     private static boolean isIoPort(BlockEntity be) {

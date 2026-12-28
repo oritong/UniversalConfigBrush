@@ -12,7 +12,9 @@ import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -24,7 +26,8 @@ import java.util.Optional;
  * Dedicated soft-compat adapter for Immersive Engineering 1.21.1.
  *
  * <p>Covers single-block and multiblock ports implementing {@code IConfigurableSides} (6-side IO
- * with relative facing support) and redstone control mode ({@code IRedstoneControl}).
+ * with relative facing support) and optional redstone inversion control. Verifies read-back on
+ * every side write so failed reflective calls never report false success.
  */
 public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "immersiveengineering");
@@ -53,8 +56,7 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
         if (be == null) {
             return false;
         }
-        return ReflectiveBridge.isInstance(be, CLS_CONFIG_SIDES)
-            || ReflectiveBridge.isInstance(be, CLS_REDSTONE_CTRL);
+        return hasConfigurableSides(be) || hasRedstoneControl(be);
     }
 
     @Override
@@ -68,10 +70,10 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
 
         ctx.targetHorizontalFacing().ifPresent(dir -> payload.putString(KEY_SOURCE_FACING, dir.getSerializedName()));
 
-        if (ReflectiveBridge.isInstance(be, CLS_CONFIG_SIDES)) {
+        if (hasConfigurableSides(be)) {
             CompoundTag sides = new CompoundTag();
             for (Direction dir : Direction.values()) {
-                Object cfg = ReflectiveBridge.invoke(be, "getSideConfig", new Class<?>[]{Direction.class}, dir).orElse(null);
+                Object cfg = readSideConfig(be, dir);
                 if (cfg instanceof Enum<?> e) {
                     sides.putString(dir.getSerializedName(), e.name());
                 }
@@ -82,7 +84,7 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
             }
         }
 
-        if (ReflectiveBridge.isInstance(be, CLS_REDSTONE_CTRL)) {
+        if (hasRedstoneControl(be)) {
             Optional<Object> inverted = ReflectiveBridge.invoke(be, "isRSInverted");
             if (inverted.isPresent()) {
                 boolean val = ReflectiveBridge.asBoolean(inverted.get(), false);
@@ -121,14 +123,14 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_FACING));
         Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
 
-        if (payload.contains(KEY_SIDES, Tag.TAG_COMPOUND) && ReflectiveBridge.isInstance(be, CLS_CONFIG_SIDES)) {
+        if (payload.contains(KEY_SIDES, Tag.TAG_COMPOUND) && hasConfigurableSides(be)) {
             CompoundTag sides = payload.getCompound(KEY_SIDES);
             for (String key : sides.getAllKeys()) {
                 Direction raw = ReflectiveBridge.parseDirection(key);
                 if (raw == null) continue;
                 Direction mapped = options.relativeFacing() ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
                 if (mapped == null) continue;
-                Object curObj = ReflectiveBridge.invoke(be, "getSideConfig", new Class<?>[]{Direction.class}, mapped).orElse(null);
+                Object curObj = readSideConfig(be, mapped);
                 String want = sides.getString(key);
                 if (curObj instanceof Enum<?> curEnum) {
                     comparedAny = true;
@@ -139,7 +141,7 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
             }
         }
 
-        if (payload.contains(KEY_RS_INVERTED) && ReflectiveBridge.isInstance(be, CLS_REDSTONE_CTRL)) {
+        if (payload.contains(KEY_RS_INVERTED) && hasRedstoneControl(be)) {
             Optional<Object> curOpt = ReflectiveBridge.invoke(be, "isRSInverted");
             if (curOpt.isPresent()) {
                 comparedAny = true;
@@ -176,28 +178,31 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
 
         Direction srcFacing = ReflectiveBridge.parseDirection(payload.getString(KEY_SOURCE_FACING));
         Direction tgtFacing = ctx.targetHorizontalFacing().orElse(null);
-        Class<?> ioClass = ReflectiveBridge.findClass(CLS_IO_SIDE_CONFIG).orElse(null);
 
-        if (payload.contains(KEY_SIDES, Tag.TAG_COMPOUND) && ReflectiveBridge.isInstance(be, CLS_CONFIG_SIDES) && ioClass != null) {
+        if (payload.contains(KEY_SIDES, Tag.TAG_COMPOUND) && hasConfigurableSides(be)) {
             CompoundTag sides = payload.getCompound(KEY_SIDES);
+            Class<?> fallbackIoClass = ReflectiveBridge.findClass(CLS_IO_SIDE_CONFIG).orElse(null);
             for (String key : sides.getAllKeys()) {
                 Direction raw = ReflectiveBridge.parseDirection(key);
                 if (raw == null) continue;
                 Direction mapped = options.relativeFacing() ? RelativeFacingUtil.remap(raw, srcFacing, tgtFacing) : raw;
                 if (mapped == null) continue;
+                Object curObj = readSideConfig(be, mapped);
+                Class<?> ioClass = curObj instanceof Enum<?> curEnum ? curEnum.getDeclaringClass() : fallbackIoClass;
+                if (ioClass == null) continue;
                 Object wantEnum = ReflectiveBridge.findEnumConstant(ioClass, sides.getString(key)).orElse(null);
-                Object curObj = ReflectiveBridge.invoke(be, "getSideConfig", new Class<?>[]{Direction.class}, mapped).orElse(null);
                 if (wantEnum != null && curObj != null) {
                     comparedAny = true;
                     if (wantEnum != curObj) {
-                        ReflectiveBridge.invoke(be, "setSideConfig", new Class<?>[]{Direction.class, ioClass}, mapped, wantEnum);
-                        modified = true;
+                        if (writeSideConfig(be, ctx, mapped, ioClass, wantEnum)) {
+                            modified = true;
+                        }
                     }
                 }
             }
         }
 
-        if (payload.contains(KEY_RS_INVERTED) && ReflectiveBridge.isInstance(be, CLS_REDSTONE_CTRL)) {
+        if (payload.contains(KEY_RS_INVERTED) && hasRedstoneControl(be)) {
             Optional<Object> curOpt = ReflectiveBridge.invoke(be, "isRSInverted");
             if (curOpt.isPresent()) {
                 comparedAny = true;
@@ -205,7 +210,10 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
                 boolean want = payload.getBoolean(KEY_RS_INVERTED);
                 if (cur != want) {
                     ReflectiveBridge.invokeAny(be, "setRSInverted", want);
-                    modified = true;
+                    boolean after = ReflectiveBridge.asBoolean(ReflectiveBridge.invoke(be, "isRSInverted").orElse(cur), cur);
+                    if (after == want) {
+                        modified = true;
+                    }
                 }
             }
         }
@@ -218,5 +226,108 @@ public final class ImmersiveEngineeringAdapter implements IConfigAdapter {
         }
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Immersive Engineering configuration");
+    }
+
+    private static boolean hasConfigurableSides(BlockEntity be) {
+        return ReflectiveBridge.isInstance(be, CLS_CONFIG_SIDES)
+            || (be.getClass().getName().startsWith("blusunrize.immersiveengineering.")
+                && ReflectiveBridge.findMethod(be.getClass(), "getSideConfig", Direction.class).isPresent());
+    }
+
+    private static boolean hasRedstoneControl(BlockEntity be) {
+        return ReflectiveBridge.isInstance(be, CLS_REDSTONE_CTRL)
+            || (be.getClass().getName().startsWith("blusunrize.immersiveengineering.")
+                && ReflectiveBridge.findMethod(be.getClass(), "isRSInverted").isPresent());
+    }
+
+    private static @Nullable Object readSideConfig(BlockEntity be, Direction dir) {
+        return ReflectiveBridge.invoke(be, "getSideConfig", new Class<?>[]{Direction.class}, dir).orElse(null);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static boolean writeSideConfig(
+        BlockEntity be,
+        BrushContext ctx,
+        Direction mapped,
+        Class<?> ioClass,
+        Object wantEnum
+    ) {
+        // 1. Direct setter if present
+        ReflectiveBridge.invoke(be, "setSideConfig", new Class<?>[]{Direction.class, ioClass}, mapped, wantEnum);
+        if (readSideConfig(be, mapped) == wantEnum) {
+            return true;
+        }
+
+        // 2. Native IConfigurableSides.toggleSide(Direction, Player) — used by CapacitorBlockEntity in IE 12.4+
+        Object[] constants = ioClass.getEnumConstants();
+        int maxSteps = constants != null ? constants.length : 4;
+        Player player = ctx.player();
+        if (ReflectiveBridge.findMethod(be.getClass(), "toggleSide", Direction.class, Player.class).isPresent()) {
+            for (int step = 0; step < maxSteps; step++) {
+                ReflectiveBridge.invoke(be, "toggleSide", new Class<?>[]{Direction.class, Player.class}, mapped, player);
+                if (readSideConfig(be, mapped) == wantEnum) {
+                    return true;
+                }
+            }
+        } else if (ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "toggleSide", 2).isPresent()) {
+            for (int step = 0; step < maxSteps; step++) {
+                ReflectiveBridge.invokeAny(be, "toggleSide", mapped, player);
+                if (readSideConfig(be, mapped) == wantEnum) {
+                    return true;
+                }
+            }
+        } else if (ReflectiveBridge.findMethod(be.getClass(), "toggleSide", Direction.class).isPresent()) {
+            for (int step = 0; step < maxSteps; step++) {
+                ReflectiveBridge.invoke(be, "toggleSide", new Class<?>[]{Direction.class}, mapped);
+                if (readSideConfig(be, mapped) == wantEnum) {
+                    return true;
+                }
+            }
+        }
+
+        // 3. Direct sideConfig field (EnumMap / Map / array)
+        Object fieldVal = ReflectiveBridge.getField(be, "sideConfig").orElse(null);
+        if (fieldVal instanceof Map map) {
+            try {
+                map.put(mapped, wantEnum);
+                if (readSideConfig(be, mapped) == wantEnum) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        } else if (fieldVal instanceof Object[] arr && arr.length == 6) {
+            try {
+                arr[mapped.ordinal()] = wantEnum;
+                if (readSideConfig(be, mapped) == wantEnum) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // 4. NBT delta fallback
+        CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(null);
+        if (full != null && full.contains("sideConfig") && wantEnum instanceof Enum<?> we) {
+            Tag scTag = full.get("sideConfig");
+            CompoundTag patch = new CompoundTag();
+            if (scTag != null && scTag.getId() == Tag.TAG_INT_ARRAY) {
+                int[] arr = full.getIntArray("sideConfig").clone();
+                if (arr.length == 6) {
+                    arr[mapped.ordinal()] = we.ordinal();
+                    patch.putIntArray("sideConfig", arr);
+                }
+            } else if (scTag instanceof CompoundTag scCompound) {
+                CompoundTag copy = scCompound.copy();
+                copy.putString(mapped.getSerializedName(), we.name());
+                patch.put("sideConfig", copy);
+            }
+            if (!patch.isEmpty()) {
+                ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
+                if (readSideConfig(be, mapped) == wantEnum) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }

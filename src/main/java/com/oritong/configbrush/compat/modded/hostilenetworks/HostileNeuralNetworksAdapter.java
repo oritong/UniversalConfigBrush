@@ -11,18 +11,23 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Dedicated soft-compat adapter for Hostile Neural Networks 1.21.1.
  *
  * <p>Targets Loot Fabricator ({@code LootFabTileEntity}): batch-syncs selected output drop
- * choices per data model ({@code savedSelections} / {@code selectedDrops} and {@code currentSel}).
+ * choices per data model ({@code saved_selections} / {@code selectedDrops} / {@code savedSelections},
+ * preserving full structured tags such as {@code {entries:[I;2],mode:"fixed"}} as well as legacy
+ * int indices) and active selection ({@code selection} / {@code currentSel}).
  * Never copies prediction matrices, energy, or crafted output items.
  */
 public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
@@ -30,6 +35,7 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
     private static final String CLS_LOOT_FAB = "dev.shadowsoffire.hostilenetworks.tile.LootFabTileEntity";
 
     private static final String KEY_SELECTIONS = "saved_selections";
+    private static final String KEY_SELECTION_TAG = "selection_tag";
     private static final String KEY_CURRENT_SEL = "current_sel";
 
     @Override
@@ -57,15 +63,20 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
         Map<String, String> summary = new LinkedHashMap<>();
 
         CompoundTag full = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
-        if (full.contains("saved_selections", Tag.TAG_COMPOUND)) {
-            payload.put(KEY_SELECTIONS, full.getCompound("saved_selections").copy());
-        } else if (full.contains("selectedDrops", Tag.TAG_COMPOUND)) {
-            payload.put(KEY_SELECTIONS, full.getCompound("selectedDrops").copy());
-        } else if (full.contains("savedSelections", Tag.TAG_COMPOUND)) {
-            payload.put(KEY_SELECTIONS, full.getCompound("savedSelections").copy());
+        String selKey = resolveSelectionsKey(full);
+        if (selKey != null) {
+            CompoundTag selCopy = full.getCompound(selKey).copy();
+            payload.put(KEY_SELECTIONS, selCopy);
+            summary.put("models", String.valueOf(selCopy.size()));
         }
 
-        if (full.contains("currentSel")) {
+        if (full.contains("selection")) {
+            Tag selTag = full.get("selection");
+            if (selTag != null) {
+                payload.put(KEY_SELECTION_TAG, selTag.copy());
+                summary.put("selection", formatTagBrief(selTag));
+            }
+        } else if (full.contains("currentSel")) {
             payload.putInt(KEY_CURRENT_SEL, full.getInt("currentSel"));
             summary.put("selection", String.valueOf(full.getInt("currentSel")));
         } else {
@@ -74,10 +85,6 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
                 payload.putInt(KEY_CURRENT_SEL, n.intValue());
                 summary.put("selection", String.valueOf(n.intValue()));
             }
-        }
-
-        if (payload.contains(KEY_SELECTIONS, Tag.TAG_COMPOUND)) {
-            summary.put("models", String.valueOf(payload.getCompound(KEY_SELECTIONS).size()));
         }
 
         if (payload.isEmpty()) {
@@ -111,19 +118,31 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
         if (payload.contains(KEY_SELECTIONS, Tag.TAG_COMPOUND)) {
             comparedAny = true;
             CompoundTag wantSel = payload.getCompound(KEY_SELECTIONS);
-            String curKey = cur.contains("saved_selections", Tag.TAG_COMPOUND) ? "saved_selections"
-                : cur.contains("selectedDrops", Tag.TAG_COMPOUND) ? "selectedDrops" : "savedSelections";
-            CompoundTag curSel = cur.getCompound(curKey);
-            for (String modelId : wantSel.getAllKeys()) {
-                int wantIdx = wantSel.getInt(modelId);
-                int curIdx = curSel.contains(modelId) ? curSel.getInt(modelId) : -1;
-                if (wantIdx != curIdx) {
-                    changes.add(new ConfigDiff.DiffEntry("model." + modelId, String.valueOf(curIdx), String.valueOf(wantIdx)));
+            String curKey = resolveSelectionsKey(cur);
+            CompoundTag curSel = curKey != null ? cur.getCompound(curKey) : new CompoundTag();
+            Set<String> allModels = new LinkedHashSet<>(wantSel.getAllKeys());
+            allModels.addAll(curSel.getAllKeys());
+            for (String modelId : allModels) {
+                Tag wantTag = wantSel.get(modelId);
+                Tag curTag = curSel.get(modelId);
+                if (!tagsEqual(curTag, wantTag)) {
+                    changes.add(new ConfigDiff.DiffEntry(
+                        "model." + modelId,
+                        formatTagBrief(curTag),
+                        formatTagBrief(wantTag)
+                    ));
                 }
             }
         }
 
-        if (payload.contains(KEY_CURRENT_SEL)) {
+        if (payload.contains(KEY_SELECTION_TAG)) {
+            comparedAny = true;
+            Tag wantTag = payload.get(KEY_SELECTION_TAG);
+            Tag curTag = cur.get("selection");
+            if (!tagsEqual(curTag, wantTag)) {
+                changes.add(new ConfigDiff.DiffEntry("selection", formatTagBrief(curTag), formatTagBrief(wantTag)));
+            }
+        } else if (payload.contains(KEY_CURRENT_SEL)) {
             comparedAny = true;
             int wantIdx = payload.getInt(KEY_CURRENT_SEL);
             int curIdx = cur.contains("currentSel") ? cur.getInt("currentSel")
@@ -153,42 +172,53 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
-        if (!payload.contains(KEY_SELECTIONS, Tag.TAG_COMPOUND) && !payload.contains(KEY_CURRENT_SEL)) {
+        if (!payload.contains(KEY_SELECTIONS, Tag.TAG_COMPOUND)
+            && !payload.contains(KEY_SELECTION_TAG)
+            && !payload.contains(KEY_CURRENT_SEL)) {
             return ApplyResult.incompatible("Loot Fabricator blueprint has no recognized fields");
         }
         CompoundTag cur = ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).orElse(new CompoundTag());
+        CompoundTag patch = new CompoundTag();
         boolean modified = false;
 
         if (payload.contains(KEY_SELECTIONS, Tag.TAG_COMPOUND)) {
-            String targetKey = cur.contains("saved_selections", Tag.TAG_COMPOUND) ? "saved_selections"
-                : cur.contains("selectedDrops", Tag.TAG_COMPOUND) ? "selectedDrops" : "saved_selections";
-            CompoundTag merged = cur.contains(targetKey, Tag.TAG_COMPOUND)
-                ? cur.getCompound(targetKey).copy()
-                : new CompoundTag();
-            CompoundTag want = payload.getCompound(KEY_SELECTIONS);
-            boolean selChanged = false;
-            for (String modelId : want.getAllKeys()) {
-                int wantIdx = want.getInt(modelId);
-                if (!merged.contains(modelId) || merged.getInt(modelId) != wantIdx) {
-                    merged.putInt(modelId, wantIdx);
-                    selChanged = true;
-                }
+            String targetKey = resolveSelectionsKey(cur);
+            if (targetKey == null) {
+                targetKey = "saved_selections";
             }
-            if (selChanged) {
-                CompoundTag patch = new CompoundTag();
-                patch.put(targetKey, merged);
-                ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
-                modified = true;
+            CompoundTag curSel = cur.contains(targetKey, Tag.TAG_COMPOUND)
+                ? cur.getCompound(targetKey)
+                : new CompoundTag();
+            CompoundTag wantSel = payload.getCompound(KEY_SELECTIONS);
+            if (!curSel.equals(wantSel)) {
+                patch.put(targetKey, wantSel.copy());
             }
         }
 
-        if (payload.contains(KEY_CURRENT_SEL)) {
+        if (payload.contains(KEY_SELECTION_TAG)) {
+            Tag wantTag = payload.get(KEY_SELECTION_TAG);
+            Tag curTag = cur.get("selection");
+            if (wantTag != null && !tagsEqual(curTag, wantTag)) {
+                patch.put("selection", wantTag.copy());
+            }
+        }
+
+        if (!patch.isEmpty()) {
+            ReflectiveBridge.writeConfigDeltaNbt(be, patch, ctx.level().registryAccess());
+            modified = true;
+        }
+
+        if (!payload.contains(KEY_SELECTION_TAG) && payload.contains(KEY_CURRENT_SEL)) {
             int wantIdx = payload.getInt(KEY_CURRENT_SEL);
-            if (ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "setSelection", 1).isPresent()) {
-                ReflectiveBridge.invokeAny(be, "setSelection", wantIdx);
-                modified = true;
-            } else if (ReflectiveBridge.setField(be, "currentSel", wantIdx)) {
-                modified = true;
+            int curIdx = cur.contains("currentSel") ? cur.getInt("currentSel")
+                : ReflectiveBridge.asInt(ReflectiveBridge.getField(be, "currentSel").orElse(-1), -1);
+            if (curIdx != wantIdx) {
+                if (ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "setSelection", 1).isPresent()) {
+                    ReflectiveBridge.invokeAny(be, "setSelection", wantIdx);
+                    modified = true;
+                } else if (ReflectiveBridge.setField(be, "currentSel", wantIdx)) {
+                    modified = true;
+                }
             }
         }
 
@@ -197,5 +227,25 @@ public final class HostileNeuralNetworksAdapter implements IConfigAdapter {
         }
         markDirtyAndSync(ctx);
         return ApplyResult.success(previous, "Applied Loot Fabricator selection");
+    }
+
+    private static @Nullable String resolveSelectionsKey(CompoundTag nbt) {
+        if (nbt.contains("saved_selections", Tag.TAG_COMPOUND)) return "saved_selections";
+        if (nbt.contains("selectedDrops", Tag.TAG_COMPOUND)) return "selectedDrops";
+        if (nbt.contains("savedSelections", Tag.TAG_COMPOUND)) return "savedSelections";
+        return null;
+    }
+
+    private static boolean tagsEqual(@Nullable Tag a, @Nullable Tag b) {
+        if (a == null) return b == null;
+        return a.equals(b);
+    }
+
+    private static String formatTagBrief(@Nullable Tag tag) {
+        if (tag == null) return "none";
+        if (tag instanceof CompoundTag c && c.contains("entries")) {
+            return c.get("entries").getAsString();
+        }
+        return tag.getAsString();
     }
 }

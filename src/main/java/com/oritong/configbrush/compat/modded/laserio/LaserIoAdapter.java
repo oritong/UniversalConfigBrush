@@ -12,19 +12,27 @@ import com.oritong.configbrush.api.IConsumableProvider;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
 import com.oritong.configbrush.compat.modded.util.UpgradeSyncHelper;
 import net.minecraft.core.Direction;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.items.IItemHandler;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,9 +40,11 @@ import java.util.Set;
 /**
  * Dedicated soft-compat adapter for LaserIO 1.21.1 ({@code LaserNodeBE}).
  *
- * <p>Syncs per-side node card channel, transfer mode, priority, redstone, and ghost filter rules
- * (counts stripped to 1). Physical cards (Item, Fluid, Energy, Chemical, Redstone) are deducted
- * via {@link UpgradeSyncHelper} and physically extracted during undo.
+ * <p>Discovers per-side {@code IItemHandler} across LaserIO 1.9.x ({@code nodeSideCaches} /
+ * {@code getNodeSide(byte)} / reflective 6-side handler scan) and syncs both typed 1.21.1
+ * {@code laserio:*} {@link DataComponentPatch} virtual settings (strictly excluding physical
+ * sub-item containers like overclockers/filters) and legacy {@code CUSTOM_DATA} fallback.
+ * Physical cards are deducted via {@link UpgradeSyncHelper} and extracted on undo.
  */
 public final class LaserIoAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("config_brush", "laserio");
@@ -43,6 +53,7 @@ public final class LaserIoAdapter implements IConfigAdapter {
 
     private static final String KEY_SIDE = "side";
     private static final String KEY_CARDS = "cards";
+    private static final String KEY_COMPONENTS = "components";
 
     private static final Set<String> SAFE_CARD_KEYS = Set.of(
         "mode", "channel", "redstoneMode", "redstoneChannel", "priority", "extractAmt", "exact",
@@ -80,6 +91,7 @@ public final class LaserIoAdapter implements IConfigAdapter {
         if (slots <= 0) {
             return Optional.empty();
         }
+        HolderLookup.Provider registries = ctx.level().registryAccess();
         CompoundTag payload = new CompoundTag();
         payload.putString(KEY_SIDE, side.getSerializedName());
         ListTag cardList = new ListTag();
@@ -95,12 +107,16 @@ public final class LaserIoAdapter implements IConfigAdapter {
             CompoundTag entry = new CompoundTag();
             entry.putInt("slot", i);
             entry.putString("card_id", cardId.toString());
+            Tag compTag = encodeSafeCardComponents(stack, registries);
+            if (compTag != null) {
+                entry.put(KEY_COMPONENTS, compTag);
+            }
             CompoundTag safeMeta = extractSafeCardConfig(stack);
             if (!safeMeta.isEmpty()) {
                 entry.put("config", safeMeta);
             }
             cardList.add(entry);
-            cardCounts.merge(cardId, 1, Integer::sum);
+            cardCounts.merge(cardId, stack.getCount(), Integer::sum);
         }
 
         if (cardList.isEmpty()) {
@@ -143,6 +159,7 @@ public final class LaserIoAdapter implements IConfigAdapter {
             return ConfigDiff.incompatible("LaserIO node side inventory unavailable");
         }
 
+        HolderLookup.Provider registries = ctx.level().registryAccess();
         Map<ResourceLocation, Integer> desired = readDesiredCardCounts(payload);
         Map<ResourceLocation, Integer> current = readCurrentCardCounts(handler);
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
@@ -152,7 +169,7 @@ public final class LaserIoAdapter implements IConfigAdapter {
         UpgradeSyncHelper.appendDiffAndMissing(
             CARD_PREFIX, "card", desired, current, options.applyConsumables(), preview, changes, missing
         );
-        if (payload.contains(KEY_CARDS, Tag.TAG_LIST)) {
+        if (hasCardSettingsDiff(handler, payload.getList(KEY_CARDS, Tag.TAG_COMPOUND), registries)) {
             changes.add(new ConfigDiff.DiffEntry("card_settings." + side.getSerializedName(), "current", "blueprint"));
         }
 
@@ -190,6 +207,7 @@ public final class LaserIoAdapter implements IConfigAdapter {
             return ApplyResult.incompatible("LaserIO node side inventory unavailable");
         }
 
+        HolderLookup.Provider registries = ctx.level().registryAccess();
         BrushConfigData previous = capture(ctx).orElse(null);
         boolean modified = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
@@ -211,19 +229,31 @@ public final class LaserIoAdapter implements IConfigAdapter {
             }
         }
 
-        // 2. Apply safe virtual card rules (channel, redstone, priority, ghost filter) onto matching cards
+        // 2. Apply safe virtual card rules (1.21.1 typed DataComponents + legacy CUSTOM_DATA) onto matching cards
         if (payload.contains(KEY_CARDS, Tag.TAG_LIST)) {
             ListTag cards = payload.getList(KEY_CARDS, Tag.TAG_COMPOUND);
             int slots = ReflectiveBridge.asInt(ReflectiveBridge.invoke(handler, "getSlots").orElse(0), 0);
             for (int i = 0; i < cards.size(); i++) {
                 CompoundTag entry = cards.getCompound(i);
                 int slot = entry.getInt("slot");
-                if (slot < 0 || slot >= slots || !entry.contains("config", Tag.TAG_COMPOUND)) continue;
+                if (slot < 0 || slot >= slots) continue;
                 Object stackObj = ReflectiveBridge.invokeAny(handler, "getStackInSlot", slot).orElse(null);
                 if (!(stackObj instanceof ItemStack installed) || installed.isEmpty()) continue;
                 ResourceLocation wantId = ResourceLocation.tryParse(entry.getString("card_id"));
                 if (wantId == null || !wantId.equals(ReflectiveBridge.itemId(installed))) continue;
-                if (applySafeCardConfig(installed, entry.getCompound("config"))) {
+
+                boolean cardChanged = false;
+                if (entry.contains(KEY_COMPONENTS)) {
+                    if (applySafeCardComponents(installed, entry.get(KEY_COMPONENTS), registries)) {
+                        cardChanged = true;
+                    }
+                }
+                if (entry.contains("config", Tag.TAG_COMPOUND)) {
+                    if (applySafeCardConfig(installed, entry.getCompound("config"))) {
+                        cardChanged = true;
+                    }
+                }
+                if (cardChanged) {
                     ReflectiveBridge.invoke(handler, "setStackInSlot", new Class<?>[]{int.class, ItemStack.class}, slot, installed);
                     modified = true;
                 }
@@ -233,6 +263,7 @@ public final class LaserIoAdapter implements IConfigAdapter {
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("LaserIO node side unchanged");
         }
+        ReflectiveBridge.invoke(be, "updateThisNode");
         ReflectiveBridge.invoke(be, "markDirtyClient");
         markDirtyAndSync(ctx);
         if (!missing.isEmpty()) {
@@ -258,6 +289,7 @@ public final class LaserIoAdapter implements IConfigAdapter {
             (id, max) -> extractCard(handler, id, max)
         );
         if (!extracted.isEmpty()) {
+            ReflectiveBridge.invoke(be, "updateThisNode");
             ReflectiveBridge.invoke(be, "markDirtyClient");
             markDirtyAndSync(ctx);
         }
@@ -265,14 +297,184 @@ public final class LaserIoAdapter implements IConfigAdapter {
     }
 
     private static @Nullable Object getNodeSideInventory(BlockEntity be, Direction side) {
-        Object viaGetter = ReflectiveBridge.invoke(be, "getNodeSide", new Class<?>[]{Direction.class}, side).orElse(null);
-        if (viaGetter != null) {
-            Object handler = ReflectiveBridge.getField(viaGetter, "laserCardHandler").orElse(null);
-            if (handler != null) return handler;
+        // 1. Direct method lookups (Direction or byte index)
+        Object viaDir = ReflectiveBridge.invoke(be, "getNodeSide", new Class<?>[]{Direction.class}, side).orElse(null);
+        Object handler = extractHandlerFromSideObj(viaDir);
+        if (handler != null) return handler;
+
+        Object viaByte = ReflectiveBridge.invoke(be, "getNodeSide", new Class<?>[]{byte.class}, (byte) side.ordinal()).orElse(null);
+        handler = extractHandlerFromSideObj(viaByte);
+        if (handler != null) return handler;
+
+        Object viaDirectInv = ReflectiveBridge.invoke(be, "getNodeSideInventory", new Class<?>[]{Direction.class}, side)
+            .or(() -> ReflectiveBridge.invokeAny(be, "getInventoryForSide", side))
+            .or(() -> ReflectiveBridge.invoke(be, "getItemHandler", new Class<?>[]{Direction.class}, side))
+            .orElse(null);
+        if (viaDirectInv != null && isItemHandler(viaDirectInv)) {
+            return viaDirectInv;
         }
-        Object mapObj = ReflectiveBridge.invoke(be, "getNodeSideInventory", new Class<?>[]{Direction.class}, side).orElse(null);
-        if (mapObj != null) return mapObj;
-        return ReflectiveBridge.invokeAny(be, "getInventoryForSide", side).orElse(null);
+
+        // 2. Named fields on LaserNodeBE (LaserIO 1.9.x uses nodeSideCaches[6] -> laserHandler)
+        int idx = side.ordinal();
+        for (String fieldName : new String[]{"nodeSideCaches", "nodeSides", "sideHandlers", "inventories"}) {
+            Object raw = ReflectiveBridge.getField(be, fieldName).orElse(null);
+            Object resolved = resolveFromSixSideContainer(raw, side, idx);
+            if (resolved != null) return resolved;
+        }
+
+        // 3. Generic superclass scan for any 6-side array/List/Map holding IItemHandler or wrapper
+        Class<?> cursor = be.getClass();
+        while (cursor != null && cursor != Object.class && cursor != BlockEntity.class) {
+            for (Field f : cursor.getDeclaredFields()) {
+                try {
+                    f.setAccessible(true);
+                    Object raw = f.get(be);
+                    Object resolved = resolveFromSixSideContainer(raw, side, idx);
+                    if (resolved != null) return resolved;
+                } catch (Throwable ignored) {
+                }
+            }
+            cursor = cursor.getSuperclass();
+        }
+        return null;
+    }
+
+    private static @Nullable Object resolveFromSixSideContainer(@Nullable Object raw, Direction side, int idx) {
+        if (raw == null) return null;
+        if (raw instanceof Object[] arr && arr.length == 6) {
+            return extractHandlerFromSideObj(arr[idx]);
+        }
+        if (raw instanceof List<?> list && list.size() == 6) {
+            return extractHandlerFromSideObj(list.get(idx));
+        }
+        if (raw instanceof Map<?, ?> map && map.containsKey(side)) {
+            return extractHandlerFromSideObj(map.get(side));
+        }
+        return null;
+    }
+
+    private static @Nullable Object extractHandlerFromSideObj(@Nullable Object sideObj) {
+        if (sideObj == null) return null;
+        if (isItemHandler(sideObj)) return sideObj;
+        for (String fieldName : new String[]{"laserHandler", "laserCardHandler", "handler", "inventory"}) {
+            Object h = ReflectiveBridge.getField(sideObj, fieldName).orElse(null);
+            if (h != null && isItemHandler(h)) {
+                return h;
+            }
+        }
+        Class<?> cursor = sideObj.getClass();
+        while (cursor != null && cursor != Object.class) {
+            for (Field f : cursor.getDeclaredFields()) {
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(sideObj);
+                    if (v != null && isItemHandler(v)) {
+                        return v;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            cursor = cursor.getSuperclass();
+        }
+        return null;
+    }
+
+    private static boolean isItemHandler(Object obj) {
+        return obj instanceof IItemHandler
+            || (ReflectiveBridge.findMethod(obj.getClass(), "getSlots").isPresent()
+                && ReflectiveBridge.findMethod(obj.getClass(), "getStackInSlot", int.class).isPresent());
+    }
+
+    private static boolean isSafeLaserIoComponent(ResourceLocation compId) {
+        if (!"laserio".equals(compId.getNamespace())) {
+            return false;
+        }
+        String path = compId.getPath().toLowerCase(Locale.ROOT);
+        // Anti-dupe: never copy sub-item containers (filter item holder, overclocker holder, etc.)
+        return !path.contains("container")
+            && !path.contains("inventory")
+            && !path.contains("handler")
+            && !path.contains("overclocker")
+            && !path.contains("contents")
+            && !path.contains("holder")
+            && !path.contains("items");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> void putComponent(DataComponentPatch.Builder builder, DataComponentType<T> type, Object value) {
+        builder.set(type, (T) value);
+    }
+
+    private static DataComponentPatch extractSafeComponentPatch(ItemStack card) {
+        DataComponentPatch.Builder builder = DataComponentPatch.builder();
+        for (Map.Entry<DataComponentType<?>, Optional<?>> entry : card.getComponentsPatch().entrySet()) {
+            ResourceLocation key = BuiltInRegistries.DATA_COMPONENT_TYPE.getKey(entry.getKey());
+            if (key == null || !isSafeLaserIoComponent(key)) continue;
+            Optional<?> val = entry.getValue();
+            if (val.isPresent()) {
+                putComponent(builder, entry.getKey(), val.get());
+            }
+        }
+        return builder.build();
+    }
+
+    private static @Nullable Tag encodeSafeCardComponents(ItemStack card, HolderLookup.Provider registries) {
+        DataComponentPatch patch = extractSafeComponentPatch(card);
+        if (patch.isEmpty()) {
+            return null;
+        }
+        return DataComponentPatch.CODEC
+            .encodeStart(registries.createSerializationContext(NbtOps.INSTANCE), patch)
+            .result()
+            .orElse(null);
+    }
+
+    private static boolean applySafeCardComponents(ItemStack card, @Nullable Tag rawTag, HolderLookup.Provider registries) {
+        if (rawTag == null) return false;
+        DataComponentPatch wantPatch = DataComponentPatch.CODEC
+            .parse(registries.createSerializationContext(NbtOps.INSTANCE), rawTag)
+            .result()
+            .orElse(null);
+        if (wantPatch == null) return false;
+        DataComponentPatch curPatch = extractSafeComponentPatch(card);
+        if (curPatch.equals(wantPatch)) {
+            return false;
+        }
+        // Remove existing safe laserio components before applying so defaults/undo restore cleanly
+        for (Map.Entry<DataComponentType<?>, Optional<?>> entry : curPatch.entrySet()) {
+            card.remove(entry.getKey());
+        }
+        card.applyComponents(wantPatch);
+        return true;
+    }
+
+    private static boolean hasCardSettingsDiff(Object handler, ListTag cards, HolderLookup.Provider registries) {
+        int slots = ReflectiveBridge.asInt(ReflectiveBridge.invoke(handler, "getSlots").orElse(0), 0);
+        for (int i = 0; i < cards.size(); i++) {
+            CompoundTag entry = cards.getCompound(i);
+            int slot = entry.getInt("slot");
+            if (slot < 0 || slot >= slots) continue;
+            Object stackObj = ReflectiveBridge.invokeAny(handler, "getStackInSlot", slot).orElse(null);
+            if (!(stackObj instanceof ItemStack installed) || installed.isEmpty()) {
+                if (entry.contains(KEY_COMPONENTS) || entry.contains("config", Tag.TAG_COMPOUND)) {
+                    return true;
+                }
+                continue;
+            }
+            if (entry.contains(KEY_COMPONENTS)) {
+                Tag curTag = encodeSafeCardComponents(installed, registries);
+                Tag wantTag = entry.get(KEY_COMPONENTS);
+                if (curTag == null || !curTag.equals(wantTag)) {
+                    return true;
+                }
+            }
+            if (entry.contains("config", Tag.TAG_COMPOUND)) {
+                if (!extractSafeCardConfig(installed).equals(entry.getCompound("config"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static CompoundTag extractSafeCardConfig(ItemStack card) {

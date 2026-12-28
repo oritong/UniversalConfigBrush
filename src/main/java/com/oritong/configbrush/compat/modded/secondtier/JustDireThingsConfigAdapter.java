@@ -34,7 +34,8 @@ public final class JustDireThingsConfigAdapter implements IConfigAdapter {
 
     private static final Set<String> SAFE_KEYS = Set.of(
         "redstoneMode", "redstoneSettings", "areaSettings", "filterSettings",
-        "tickSpeed", "direction", "allowlist", "compareNBT", "xOffset", "yOffset", "zOffset",
+        "tickSpeed", "tickspeed", "tick_speed",
+        "direction", "allowlist", "compareNBT", "xOffset", "yOffset", "zOffset",
         "xSize", "ySize", "zSize", "renderArea", "xRadius", "yRadius", "zRadius"
     );
 

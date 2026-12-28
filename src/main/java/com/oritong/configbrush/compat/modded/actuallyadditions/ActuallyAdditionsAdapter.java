@@ -31,8 +31,13 @@ public final class ActuallyAdditionsAdapter implements IConfigAdapter {
     private static final String PKG_AA_BE = "de.ellpeck.actuallyadditions.mod.tile.";
 
     private static final Set<String> SAFE_KEYS = Set.of(
-        "isPulseMode", "pulseMode", "redstoneMode", "isWhitelist", "whitelist",
-        "checkDamage", "checkNBT", "checkMod", "checkTag", "priority", "mode", "showParticles",
+        "isPulseMode", "IsPulseMode", "pulseMode", "PulseMode",
+        "redstoneMode", "RedstoneMode", "Redstone",
+        "isWhitelist", "IsWhitelist", "whitelist", "Whitelist",
+        "checkDamage", "CheckDamage", "checkNBT", "CheckNBT",
+        "checkMod", "CheckMod", "checkTag", "CheckTag",
+        "priority", "Priority", "mode", "Mode",
+        "showParticles", "ShowParticles",
         "Filter", "filter"
     );
 
