@@ -20,6 +20,7 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
@@ -478,9 +479,12 @@ public final class SfmConfigAdapter implements IConfigAdapter {
         }
 
         if (insertedNewDisk) {
-            ReflectiveBridge.invoke(
-                manager, "setItem", new Class<?>[]{int.class, ItemStack.class}, 0, disk
-            );
+            if (!setManagerDisk(manager, disk)) {
+                consumables.returnItem(disk);
+                return ApplyResult.incompatible("Failed to insert SFM disk into manager");
+            }
+            ReflectiveBridge.invoke(manager, "ensureRebuildWarnings");
+            ReflectiveBridge.invoke(manager, "rebuildProgramAndUpdateDisk");
             consumables.recordDelta(ConsumedDelta.inserted(SLOT_DISK, disk.copy()));
         } else {
             // Recompile program immediately and update client/menu state without opening GUI.
@@ -735,10 +739,41 @@ public final class SfmConfigAdapter implements IConfigAdapter {
 
     private static ItemStack getManagerDisk(BlockEntity manager) {
         Object disk = ReflectiveBridge.invoke(manager, "getDisk").orElse(null);
-        return disk instanceof ItemStack stack && !stack.isEmpty() ? stack : ItemStack.EMPTY;
+        if (disk instanceof ItemStack stack && !stack.isEmpty()) {
+            return stack;
+        }
+        if (manager instanceof Container container && container.getContainerSize() > 0) {
+            ItemStack slot0 = container.getItem(0);
+            if (!slot0.isEmpty()) {
+                return slot0;
+            }
+        }
+        return ItemStack.EMPTY;
+    }
+
+    private static boolean setManagerDisk(BlockEntity manager, ItemStack disk) {
+        // ManagerBlockEntity implements vanilla Container (SRG-obfuscated in 1.20.1 prod); cast directly!
+        if (manager instanceof Container container && container.getContainerSize() > 0) {
+            container.setItem(0, disk);
+            return !container.getItem(0).isEmpty() || !getManagerDisk(manager).isEmpty();
+        }
+        var m = ReflectiveBridge.findMethod(manager.getClass(), "setItem", int.class, ItemStack.class);
+        if (m.isPresent()) {
+            ReflectiveBridge.invokeMethod(m.get(), manager, 0, disk);
+            return !getManagerDisk(manager).isEmpty();
+        }
+        return false;
     }
 
     private static ItemStack extractDiskFromManager(BlockEntity manager) {
+        if (manager instanceof Container container && container.getContainerSize() > 0) {
+            ItemStack current = container.getItem(0);
+            if (current.isEmpty()) {
+                return ItemStack.EMPTY;
+            }
+            ItemStack removed = container.removeItem(0, 1);
+            return removed.isEmpty() ? ItemStack.EMPTY : removed;
+        }
         Object current = ReflectiveBridge.invoke(manager, "getItem", new Class<?>[]{int.class}, 0).orElse(null);
         if (!(current instanceof ItemStack stack) || stack.isEmpty()) {
             return ItemStack.EMPTY;
