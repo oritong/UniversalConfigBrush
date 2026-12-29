@@ -819,29 +819,43 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
     private static @Nullable ResourceLocation getUpgradeItemId(Object upgrade) {
         Class<?> utilsCls = ReflectiveBridge.findClass(CLS_UPGRADE_UTILS).orElse(null);
         Class<?> upgCls = ReflectiveBridge.findClass(CLS_UPGRADE).orElse(null);
-        if (utilsCls == null || upgCls == null) {
-            return null;
-        }
-        Optional<Method> getItem = ReflectiveBridge.findMethod(utilsCls, "getItem", upgCls);
-        if (getItem.isEmpty()) {
-            return null;
-        }
-        Object holderObj = ReflectiveBridge.invokeMethod(getItem.get(), null, upgrade).orElse(null);
-        if (holderObj instanceof net.minecraft.world.level.ItemLike itemLike) {
-            Item item = itemLike.asItem();
-            if (item != null) {
-                return BuiltInRegistries.ITEM.getKey(item);
+        if (utilsCls != null && upgCls != null) {
+            Optional<Method> getItem = ReflectiveBridge.findMethod(utilsCls, "getItem", upgCls);
+            if (getItem.isPresent()) {
+                Object holderObj = ReflectiveBridge.invokeMethod(getItem.get(), null, upgrade).orElse(null);
+                if (holderObj instanceof net.minecraft.world.level.ItemLike itemLike) {
+                    Item item = itemLike.asItem();
+                    if (item != null) {
+                        return BuiltInRegistries.ITEM.getKey(item);
+                    }
+                }
+                if (holderObj instanceof ItemStack stack && !stack.isEmpty()) {
+                    return BuiltInRegistries.ITEM.getKey(stack.getItem());
+                }
+                if (holderObj instanceof Holder<?> holder && holder.value() instanceof Item item) {
+                    return BuiltInRegistries.ITEM.getKey(item);
+                }
+            }
+            // Mekanism 10.4.x (1.20.1) UpgradeUtils has getStack(Upgrade) / getStack(Upgrade, int) instead of getItem(Upgrade)
+            Object stackObj = findUpgradeStack(upgrade, 1);
+            if (stackObj instanceof ItemStack stack && !stack.isEmpty()) {
+                return BuiltInRegistries.ITEM.getKey(stack.getItem());
+            }
+            Optional<Method> getStack1 = ReflectiveBridge.findMethod(utilsCls, "getStack", upgCls);
+            if (getStack1.isPresent()) {
+                Object singleObj = ReflectiveBridge.invokeMethod(getStack1.get(), null, upgrade).orElse(null);
+                if (singleObj instanceof ItemStack stack && !stack.isEmpty()) {
+                    return BuiltInRegistries.ITEM.getKey(stack.getItem());
+                }
             }
         }
-        if (holderObj instanceof ItemStack stack && !stack.isEmpty()) {
-            return BuiltInRegistries.ITEM.getKey(stack.getItem());
-        }
-        if (holderObj instanceof Holder<?> holder && holder.value() instanceof Item item) {
-            return BuiltInRegistries.ITEM.getKey(item);
-        }
-        Object stackObj = findUpgradeStack(upgrade, 1);
-        if (stackObj instanceof ItemStack stack && !stack.isEmpty()) {
-            return BuiltInRegistries.ITEM.getKey(stack.getItem());
+        // Final fallback: mekanism:upgrade_<rawName>
+        Object rawName = ReflectiveBridge.invoke(upgrade, "getRawName").orElse(null);
+        if (rawName instanceof String s && !s.isEmpty()) {
+            ResourceLocation guess = new ResourceLocation("mekanism", "upgrade_" + s);
+            if (BuiltInRegistries.ITEM.containsKey(guess)) {
+                return guess;
+            }
         }
         return null;
     }

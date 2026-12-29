@@ -252,10 +252,35 @@ public final class ProductiveBeesAdapter implements IConfigAdapter {
             if (!(stackObj instanceof ItemStack stack) || stack.isEmpty() || !itemId.equals(ReflectiveBridge.itemId(stack))) {
                 continue;
             }
+            int take = Math.min(needed, stack.getCount());
             Object extObj = ReflectiveBridge.invoke(
-                handler, "extractItem", new Class<?>[]{int.class, int.class, boolean.class}, i, Math.min(needed, stack.getCount()), false
+                handler, "extractItem", new Class<?>[]{int.class, int.class, boolean.class}, i, take, false
             ).orElse(ItemStack.EMPTY);
-            if (extObj instanceof ItemStack ext && !ext.isEmpty()) {
+            ItemStack ext = extObj instanceof ItemStack s ? s : ItemStack.EMPTY;
+            if (ext.isEmpty()) {
+                // Productive Bees InventoryHandlerHelper.UpgradeHandler blocks automation extractItem(int,int,boolean);
+                // try its 4-arg overload (fromAutomation=false) first, then direct IItemHandlerModifiable#setStackInSlot.
+                Object ext4 = ReflectiveBridge.invoke(
+                    handler, "extractItem", new Class<?>[]{int.class, int.class, boolean.class, boolean.class},
+                    i, take, false, false
+                ).orElse(ItemStack.EMPTY);
+                if (ext4 instanceof ItemStack s && !s.isEmpty()) {
+                    ext = s;
+                }
+            }
+            if (ext.isEmpty()) {
+                ItemStack left = stack.getCount() > take ? stack.copyWithCount(stack.getCount() - take) : ItemStack.EMPTY;
+                if (handler instanceof net.minecraftforge.items.IItemHandlerModifiable modifiable) {
+                    ext = stack.copyWithCount(take);
+                    modifiable.setStackInSlot(i, left);
+                } else if (ReflectiveBridge.findMethod(handler.getClass(), "setStackInSlot", int.class, ItemStack.class).isPresent()) {
+                    ext = stack.copyWithCount(take);
+                    ReflectiveBridge.invoke(
+                        handler, "setStackInSlot", new Class<?>[]{int.class, ItemStack.class}, i, left
+                    );
+                }
+            }
+            if (!ext.isEmpty()) {
                 if (acc.isEmpty()) {
                     acc = ext.copy();
                 } else {
