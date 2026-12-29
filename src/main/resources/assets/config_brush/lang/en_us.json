@@ -65,7 +65,7 @@
   "hud.config_brush.diff.box_preview": "Box: %s compatible block(s)",
 
   "guide.config_brush.name": "Universal Config Brush Guide",
-  "guide.config_brush.tooltip": "Controls, modes, anti-dupe sync, and mod compatibility.",
+  "guide.config_brush.tooltip": "Controls, modes, and preset usage guide.",
   "hud.config_brush.capture.ready": "Copy: %s",
   "hud.config_brush.diff.sneak_to_copy": "Sneak + RMB to copy"
 }

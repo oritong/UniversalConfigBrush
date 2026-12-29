@@ -65,7 +65,7 @@
   "hud.config_brush.diff.box_preview": "框选：%s 个可应用方块",
 
   "guide.config_brush.name": "通用配置刷指南",
-  "guide.config_brush.tooltip": "操作说明、涂刷模式、防刷物机制与模组兼容指南。",
+  "guide.config_brush.tooltip": "通用配置刷操作说明与快捷键一览。",
   "hud.config_brush.capture.ready": "吸取：%s",
   "hud.config_brush.diff.sneak_to_copy": "潜行 + 右键可吸取"
 }
