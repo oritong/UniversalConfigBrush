@@ -4,6 +4,7 @@ import com.oritong.configbrush.api.ApplyOptions;
 import com.oritong.configbrush.api.ApplyResult;
 import com.oritong.configbrush.api.BrushConfigData;
 import com.oritong.configbrush.api.BrushContext;
+import com.oritong.configbrush.api.CompatibilityStatus;
 import com.oritong.configbrush.api.ConfigDiff;
 import com.oritong.configbrush.api.ConsumableRequirement;
 import com.oritong.configbrush.api.ConsumedDelta;
@@ -211,7 +212,7 @@ public final class GtceuModernAdapter implements IConfigAdapter {
             currentTag.put(KEY_COVER, currentCovers);
         }
 
-        CompoundTag desiredTag = resolveEffectiveConfigTag(ctx, resolved, data, options, options.applyConsumables());
+        CompoundTag desiredTag = resolveEffectiveConfigTag(ctx, resolved, data, options, true);
         List<ConfigDiff.DiffEntry> changes = diffConfigTags(currentTag, desiredTag, options.applyConsumables());
         if (changes.isEmpty()) {
             return ConfigDiff.noChange("GTCEu Modern configuration already matches");
@@ -240,7 +241,7 @@ public final class GtceuModernAdapter implements IConfigAdapter {
         }
 
         BrushConfigData previous = capture(ctx).orElse(null);
-        CompoundTag desiredTag = resolveEffectiveConfigTag(ctx, resolved, data, options, options.applyConsumables());
+        CompoundTag desiredTag = resolveEffectiveConfigTag(ctx, resolved, data, options, true);
 
         boolean modified = resolved.isMachine()
             ? applyMachineConfig(resolved.target(), desiredTag)
@@ -248,7 +249,7 @@ public final class GtceuModernAdapter implements IConfigAdapter {
 
         List<ConsumedDelta> consumedDeltas = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missingCovers = new ArrayList<>();
-        if (options.applyConsumables() && desiredTag.contains(KEY_COVER, Tag.TAG_COMPOUND)) {
+        if (desiredTag.contains(KEY_COVER, Tag.TAG_COMPOUND)) {
             ServerPlayer serverPlayer = ctx.player() instanceof ServerPlayer sp ? sp : null;
             boolean coverChanged = applyCovers(
                 resolved.target(),
@@ -264,7 +265,14 @@ public final class GtceuModernAdapter implements IConfigAdapter {
 
         if (!modified) {
             if (!missingCovers.isEmpty()) {
-                return ApplyResult.partial(previous, consumedDeltas, missingCovers, "Missing GTCEu cover items");
+                return new ApplyResult(
+                    CompatibilityStatus.PARTIAL_MISSING_ITEM,
+                    false,
+                    null,
+                    consumedDeltas,
+                    missingCovers,
+                    "Missing GTCEu cover items"
+                );
             }
             return ApplyResult.noChange("GTCEu Modern configuration unchanged");
         }
@@ -729,7 +737,10 @@ public final class GtceuModernAdapter implements IConfigAdapter {
                 continue;
             }
 
-            // Target side is empty: resolve CoverDefinition and consume 1 physical cover item in survival.
+            // Target side is empty: installing a new physical cover requires applyConsumables=true.
+            if (!options.applyConsumables()) {
+                continue;
+            }
             Object coverDef = resolveCoverDefinition(entry);
             if (coverDef == null) {
                 continue;
@@ -1006,19 +1017,24 @@ public final class GtceuModernAdapter implements IConfigAdapter {
     ) {
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         for (String key : desired.getAllKeys()) {
-            if (KEY_COVER.equals(key) && !compareCovers) {
-                continue;
-            }
             if (KEY_COVER.equals(key) && desired.contains(KEY_COVER, Tag.TAG_COMPOUND)) {
                 CompoundTag wantCovers = desired.getCompound(KEY_COVER);
                 CompoundTag curCovers = current.contains(KEY_COVER, Tag.TAG_COMPOUND)
                     ? current.getCompound(KEY_COVER)
                     : new CompoundTag();
                 for (String side : wantCovers.getAllKeys()) {
-                    Tag w = wantCovers.get(side);
-                    Tag c = curCovers.get(side);
-                    if (!Objects.equals(c, w)) {
-                        changes.add(new ConfigDiff.DiffEntry("cover." + side, c == null ? "none" : "current", "blueprint"));
+                    CompoundTag w = wantCovers.getCompound(side);
+                    boolean hasCur = curCovers.contains(side, Tag.TAG_COMPOUND);
+                    if (!hasCur) {
+                        if (compareCovers) {
+                            changes.add(new ConfigDiff.DiffEntry("cover." + side, "none", "blueprint"));
+                        }
+                        continue;
+                    }
+                    CompoundTag c = curCovers.getCompound(side);
+                    if (w.getString(KEY_COVER_ITEM).equals(c.getString(KEY_COVER_ITEM))
+                        && !Objects.equals(c.getCompound(KEY_COVER_CONFIG), w.getCompound(KEY_COVER_CONFIG))) {
+                        changes.add(new ConfigDiff.DiffEntry("cover." + side, "current", "blueprint"));
                     }
                 }
                 continue;
