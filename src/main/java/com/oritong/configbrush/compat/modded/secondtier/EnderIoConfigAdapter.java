@@ -36,7 +36,7 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
 
     private static final Set<String> SAFE_KEYS = Set.of(
         "RedstoneControl", "redstone_control", "RedstoneMode", "redstone_mode",
-        "IOConfig", "io_config", "AlloySmelterMode", "Mode", "mode"
+        "IOConfig", "IoConfig", "io_config", "AlloySmelterMode", "Mode", "mode"
     );
 
     @Override
@@ -61,7 +61,9 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
             return false;
         }
         return ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "getIOMode", 1).isPresent()
+            || ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "getIoMode", 1).isPresent()
             || ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "getIOConfig", 0).isPresent()
+            || ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "getIoConfig", 0).isPresent()
             || ReflectiveBridge.findMethodByNameAndArity(be.getClass(), "getRedstoneControl", 0).isPresent()
             || ReflectiveBridge.findField(be.getClass(), "ioConfig").isPresent()
             || ReflectiveBridge.findField(be.getClass(), "redstoneControl").isPresent()
@@ -100,8 +102,8 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
         ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).ifPresent(full -> {
             for (String key : SAFE_KEYS) {
                 if (!full.contains(key)) continue;
-                // Skip IOConfig / RedstoneControl in extra if already captured cleanly via API
-                if (!sides.isEmpty() && (key.equals("IOConfig") || key.equals("io_config"))) continue;
+                // Skip IOConfig / IoConfig / RedstoneControl in extra if already captured cleanly via API
+                if (!sides.isEmpty() && (key.equals("IOConfig") || key.equals("IoConfig") || key.equals("io_config"))) continue;
                 if (rs instanceof Enum<?> && (key.equals("RedstoneControl") || key.equals("redstone_control") || key.equals("RedstoneMode") || key.equals("redstone_mode"))) continue;
                 Tag tag = full.get(key);
                 if (tag != null) extra.put(key, tag.copy());
@@ -253,16 +255,19 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
     }
 
     private static @Nullable Object readIOMode(BlockEntity be, Direction dir) {
-        Optional<Object> direct = ReflectiveBridge.invokeAny(be, "getIOMode", dir);
+        Optional<Object> direct = ReflectiveBridge.invokeAny(be, "getIOMode", dir)
+            .or(() -> ReflectiveBridge.invokeAny(be, "getIoMode", dir));
         if (direct.isPresent() && direct.get() instanceof Enum<?>) {
             return direct.get();
         }
         Object ioConfig = ReflectiveBridge.invoke(be, "getIOConfig")
+            .or(() -> ReflectiveBridge.invoke(be, "getIoConfig"))
             .or(() -> ReflectiveBridge.getField(be, "ioConfig"))
             .orElse(null);
         if (ioConfig != null) {
             Optional<Object> viaCfg = ReflectiveBridge.invokeAny(ioConfig, "getMode", dir)
-                .or(() -> ReflectiveBridge.invokeAny(ioConfig, "getIOMode", dir));
+                .or(() -> ReflectiveBridge.invokeAny(ioConfig, "getIOMode", dir))
+                .or(() -> ReflectiveBridge.invokeAny(ioConfig, "getIoMode", dir));
             if (viaCfg.isPresent() && viaCfg.get() instanceof Enum<?>) {
                 return viaCfg.get();
             }
@@ -273,17 +278,20 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
     private static boolean writeIOMode(BlockEntity be, Direction targetDir, Object wantMode) {
         // 1. Direct setter on BlockEntity
         ReflectiveBridge.invokeAny(be, "setIOMode", targetDir, wantMode);
+        ReflectiveBridge.invokeAny(be, "setIoMode", targetDir, wantMode);
         if (readIOMode(be, targetDir) == wantMode) {
             return true;
         }
-        // 2. Mutable or immutable IOConfig (Ender IO 8.x uses IOConfig.withMode -> setIOConfig)
+        // 2. Mutable or immutable IOConfig (Ender IO 6.x uses getIoConfig().setMode; 8.x uses withMode -> setIOConfig)
         Object ioConfig = ReflectiveBridge.invoke(be, "getIOConfig")
+            .or(() -> ReflectiveBridge.invoke(be, "getIoConfig"))
             .or(() -> ReflectiveBridge.getField(be, "ioConfig"))
             .orElse(null);
         if (ioConfig != null) {
             Optional<Object> setRes = ReflectiveBridge.invokeAny(ioConfig, "setMode", targetDir, wantMode);
             if (setRes.isPresent() && setRes.get().getClass() == ioConfig.getClass()) {
                 ReflectiveBridge.invokeAny(be, "setIOConfig", setRes.get());
+                ReflectiveBridge.invokeAny(be, "setIoConfig", setRes.get());
             }
             if (readIOMode(be, targetDir) == wantMode) {
                 return true;
@@ -291,6 +299,7 @@ public final class EnderIoConfigAdapter implements IConfigAdapter {
             Optional<Object> withRes = ReflectiveBridge.invokeAny(ioConfig, "withMode", targetDir, wantMode);
             if (withRes.isPresent()) {
                 ReflectiveBridge.invokeAny(be, "setIOConfig", withRes.get());
+                ReflectiveBridge.invokeAny(be, "setIoConfig", withRes.get());
                 if (readIOMode(be, targetDir) == wantMode) {
                     return true;
                 }

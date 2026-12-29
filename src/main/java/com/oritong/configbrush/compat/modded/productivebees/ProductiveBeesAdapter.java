@@ -190,11 +190,21 @@ public final class ProductiveBeesAdapter implements IConfigAdapter {
     }
 
     private static @Nullable Object getUpgradeHandler(BlockEntity be) {
-        Object viaGetter = ReflectiveBridge.invoke(be, "getUpgradeHandler").orElse(null);
+        Object viaGetter = unwrapUpgradeHandler(ReflectiveBridge.invoke(be, "getUpgradeHandler").orElse(null));
         if (viaGetter != null) {
             return viaGetter;
         }
-        return ReflectiveBridge.getField(be, "upgradeHandler").orElse(null);
+        return unwrapUpgradeHandler(ReflectiveBridge.getField(be, "upgradeHandler").orElse(null));
+    }
+
+    private static @Nullable Object unwrapUpgradeHandler(@Nullable Object candidate) {
+        if (candidate == null) {
+            return null;
+        }
+        if (candidate instanceof net.minecraftforge.common.util.LazyOptional<?> lo) {
+            return lo.resolve().orElse(null);
+        }
+        return candidate;
     }
 
     private static Map<ResourceLocation, Integer> readUpgrades(BlockEntity be) {

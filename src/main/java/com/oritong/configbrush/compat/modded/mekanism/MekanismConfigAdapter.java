@@ -827,8 +827,21 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             return null;
         }
         Object holderObj = ReflectiveBridge.invokeMethod(getItem.get(), null, upgrade).orElse(null);
+        if (holderObj instanceof net.minecraft.world.level.ItemLike itemLike) {
+            Item item = itemLike.asItem();
+            if (item != null) {
+                return BuiltInRegistries.ITEM.getKey(item);
+            }
+        }
+        if (holderObj instanceof ItemStack stack && !stack.isEmpty()) {
+            return BuiltInRegistries.ITEM.getKey(stack.getItem());
+        }
         if (holderObj instanceof Holder<?> holder && holder.value() instanceof Item item) {
             return BuiltInRegistries.ITEM.getKey(item);
+        }
+        Object stackObj = findUpgradeStack(upgrade, 1);
+        if (stackObj instanceof ItemStack stack && !stack.isEmpty()) {
+            return BuiltInRegistries.ITEM.getKey(stack.getItem());
         }
         return null;
     }

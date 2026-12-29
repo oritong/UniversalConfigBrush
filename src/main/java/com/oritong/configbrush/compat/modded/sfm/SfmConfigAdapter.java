@@ -789,14 +789,31 @@ public final class SfmConfigAdapter implements IConfigAdapter {
             CLS_DISK_ITEM, "getProgramStringReadOnly", new Class<?>[]{ItemStack.class}, disk
         ).or(() -> ReflectiveBridge.invokeStatic(
             CLS_DISK_ITEM, "getProgramString", new Class<?>[]{ItemStack.class}, disk
+        )).or(() -> ReflectiveBridge.invokeStatic(
+            CLS_DISK_ITEM, "getProgram", new Class<?>[]{ItemStack.class}, disk
         )).orElse(null);
+        if (res instanceof String s && !s.isEmpty()) {
+            return s;
+        }
+        CompoundTag tag = disk.getTag();
+        if (tag != null && tag.contains("sfm:program", Tag.TAG_STRING)) {
+            return tag.getString("sfm:program");
+        }
         return res instanceof String s ? s : "";
     }
 
     private static void setDiskProgram(ItemStack disk, String program) {
-        ReflectiveBridge.invokeStatic(
-            CLS_DISK_ITEM, "setProgram", new Class<?>[]{ItemStack.class, String.class}, disk, program
-        );
+        String safeProgram = program == null ? "" : program;
+        boolean invoked = ReflectiveBridge.findClass(CLS_DISK_ITEM)
+            .flatMap(cls -> ReflectiveBridge.findMethod(cls, "setProgram", ItemStack.class, String.class))
+            .map(m -> {
+                ReflectiveBridge.invokeMethod(m, null, disk, safeProgram);
+                return true;
+            })
+            .orElse(false);
+        if (!invoked || (!safeProgram.isEmpty() && getDiskProgram(disk).isEmpty())) {
+            disk.getOrCreateTag().putString("sfm:program", safeProgram);
+        }
     }
 
     private static String getDiskProgramName(ItemStack disk) {
@@ -805,13 +822,28 @@ public final class SfmConfigAdapter implements IConfigAdapter {
         ).or(() -> ReflectiveBridge.invokeStatic(
             CLS_DISK_ITEM, "getProgramName", new Class<?>[]{ItemStack.class}, disk
         )).orElse(null);
+        if (res instanceof String s && !s.isEmpty()) {
+            return s;
+        }
+        CompoundTag tag = disk.getTag();
+        if (tag != null && tag.contains("sfm:name", Tag.TAG_STRING)) {
+            return tag.getString("sfm:name");
+        }
         return res instanceof String s ? s : "";
     }
 
     private static void setDiskProgramName(ItemStack disk, String name) {
-        ReflectiveBridge.invokeStatic(
-            CLS_DISK_ITEM, "setProgramName", new Class<?>[]{ItemStack.class, String.class}, disk, name
-        );
+        String safeName = name == null ? "" : name;
+        boolean invoked = ReflectiveBridge.findClass(CLS_DISK_ITEM)
+            .flatMap(cls -> ReflectiveBridge.findMethod(cls, "setProgramName", ItemStack.class, String.class))
+            .map(m -> {
+                ReflectiveBridge.invokeMethod(m, null, disk, safeName);
+                return true;
+            })
+            .orElse(false);
+        if (!invoked || (!safeName.isEmpty() && getDiskProgramName(disk).isEmpty())) {
+            disk.getOrCreateTag().putString("sfm:name", safeName);
+        }
     }
 
     private static CompoundTag readRelativeLabels(ItemStack disk, BlockPos origin) {

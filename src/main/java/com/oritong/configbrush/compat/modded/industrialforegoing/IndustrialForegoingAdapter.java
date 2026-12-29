@@ -546,19 +546,80 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
         int slots = ReflectiveBridge.asInt(ReflectiveBridge.invoke(inv, "getSlots").orElse(0), 0);
         int original = stack.getCount();
         ItemStack remaining = stack.copy();
+        ResourceLocation itemId = ReflectiveBridge.itemId(stack);
+        boolean isIfAddonItem = itemId != null
+            && ("industrialforegoing".equals(itemId.getNamespace())
+                || stack.getItem().getClass().getName().toLowerCase(java.util.Locale.ROOT).contains("addon"));
+
         for (int i = 0; i < slots && !remaining.isEmpty(); i++) {
-            ItemStack single = remaining.copyWithCount(1);
-            if (!canAcceptAddon(be, single)) {
-                break;
+            Object existingObj = ReflectiveBridge.invoke(inv, "getStackInSlot", new Class<?>[]{int.class}, i).orElse(null);
+            if (existingObj instanceof ItemStack existing && !existing.isEmpty()) {
+                continue;
             }
-            Object res = ReflectiveBridge.invoke(
-                inv, "insertItem", new Class<?>[]{int.class, ItemStack.class, boolean.class}, i, single, false
-            ).orElse(null);
-            if (res instanceof ItemStack left && left.isEmpty()) {
+            ItemStack single = remaining.copyWithCount(1);
+            boolean accepted = false;
+
+            // 1. Standard path: canAcceptAugment + IItemHandler#insertItem
+            if (canAcceptAddon(be, single)) {
+                Object res = ReflectiveBridge.invoke(
+                    inv, "insertItem", new Class<?>[]{int.class, ItemStack.class, boolean.class}, i, single, false
+                ).orElse(null);
+                if (res instanceof ItemStack left && left.isEmpty()) {
+                    accepted = true;
+                }
+            }
+
+            // 2. IF 3.5.x (1.20.1) fallback: addons created without onCraftedBy lack TitaniumAugment NBT,
+            //    causing AugmentWrapper.isAugment() and InventoryComponent's input filter to reject them.
+            if (!accepted && isIfAddonItem && (!single.hasTag() || !single.getTag().contains("TitaniumAugment"))) {
+                ItemStack prepared = single.copy();
+                try {
+                    if (be.getLevel() != null) {
+                        prepared.getItem().onCraftedBy(prepared, be.getLevel(), null);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (canAcceptAddon(be, prepared)) {
+                    Object res = ReflectiveBridge.invoke(
+                        inv, "insertItem", new Class<?>[]{int.class, ItemStack.class, boolean.class}, i, prepared, false
+                    ).orElse(null);
+                    if (res instanceof ItemStack left && left.isEmpty()) {
+                        accepted = true;
+                    }
+                }
+                // If still rejected (e.g. untagged raw addon stack matching source slot), place directly
+                // into the empty augment slot as long as the same addon item isn't already installed.
+                if (!accepted && !hasSameAddonInstalled(inv, slots, itemId)) {
+                    if (inv instanceof net.minecraftforge.items.IItemHandlerModifiable modifiable) {
+                        modifiable.setStackInSlot(i, single);
+                        accepted = true;
+                    } else if (ReflectiveBridge.findMethod(inv.getClass(), "setStackInSlot", int.class, ItemStack.class).isPresent()) {
+                        ReflectiveBridge.invoke(
+                            inv, "setStackInSlot", new Class<?>[]{int.class, ItemStack.class}, i, single
+                        );
+                        accepted = true;
+                    }
+                }
+            }
+
+            if (accepted) {
                 remaining.shrink(1);
             }
         }
         return original - remaining.getCount();
+    }
+
+    private static boolean hasSameAddonInstalled(Object inv, int slots, @Nullable ResourceLocation itemId) {
+        if (itemId == null) {
+            return false;
+        }
+        for (int i = 0; i < slots; i++) {
+            Object obj = ReflectiveBridge.invoke(inv, "getStackInSlot", new Class<?>[]{int.class}, i).orElse(null);
+            if (obj instanceof ItemStack s && !s.isEmpty() && itemId.equals(ReflectiveBridge.itemId(s))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static ItemStack extractAddon(Object inv, ResourceLocation itemId, int maxCount) {
@@ -573,11 +634,21 @@ public final class IndustrialForegoingAdapter implements IConfigAdapter {
             if (!(stackObj instanceof ItemStack stack) || stack.isEmpty() || !itemId.equals(ReflectiveBridge.itemId(stack))) {
                 continue;
             }
+            int take = Math.min(needed, stack.getCount());
             Object extObj = ReflectiveBridge.invoke(
                 inv, "extractItem", new Class<?>[]{int.class, int.class, boolean.class},
-                i, Math.min(needed, stack.getCount()), false
+                i, take, false
             ).orElse(ItemStack.EMPTY);
-            if (extObj instanceof ItemStack ext && !ext.isEmpty()) {
+            ItemStack ext = extObj instanceof ItemStack s ? s : ItemStack.EMPTY;
+            if (ext.isEmpty()) {
+                // Fallback for InventoryComponent with extract filter restrictions
+                if (inv instanceof net.minecraftforge.items.IItemHandlerModifiable modifiable) {
+                    ext = stack.copyWithCount(take);
+                    ItemStack left = stack.getCount() > take ? stack.copyWithCount(stack.getCount() - take) : ItemStack.EMPTY;
+                    modifiable.setStackInSlot(i, left);
+                }
+            }
+            if (!ext.isEmpty()) {
                 if (acc.isEmpty()) {
                     acc = ext.copy();
                 } else {

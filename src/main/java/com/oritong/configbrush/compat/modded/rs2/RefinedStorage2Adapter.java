@@ -17,6 +17,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraftforge.items.IItemHandler;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
@@ -29,15 +30,19 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Native soft-compat adapter for Refined Storage 2 (1.21.1, {@code com.refinedmods.refinedstorage}).
+ * Native soft-compat adapter for Refined Storage 1 (1.20.1, {@code NetworkNodeBlockEntity#getNode()})
+ * and Refined Storage 2 (1.21.1, {@code com.refinedmods.refinedstorage}).
  *
  * <p>Supports Exporter, Importer, External Storage, Interface, Destructor, Constructor, and Detector:
  * <ul>
- *   <li>Virtual: RS2 2.0.x short NBT keys ({@code fm}, {@code rf}, {@code rm}, {@code sm}, {@code am},
+ *   <li>Virtual (RS1 1.12.x): {@code NetworkNode#writeConfiguration(CompoundTag)} /
+ *       {@code readConfiguration(CompoundTag)} + {@code markDirty()}.</li>
+ *   <li>Virtual (RS2 2.0.x): short NBT keys ({@code fm}, {@code rf}, {@code rm}, {@code sm}, {@code am},
  *       {@code pr}, {@code flt}, {@code reg}, {@code mod}, {@code vis}) plus legacy long keys.
  *       Pure virtual, never copies physical inventories.</li>
  *   <li>Physical consumables (anti-dupe, real extraction on undo): upgrade cards via
- *       {@code UpgradeContainer} discovered via method or reflective field scan.</li>
+ *       {@code UpgradeItemHandler} ({@link IItemHandler} on RS1 {@code NetworkNode#getUpgrades()})
+ *       or {@code UpgradeContainer} ({@link Container} on RS2).</li>
  * </ul>
  */
 public final class RefinedStorage2Adapter implements IConfigAdapter {
@@ -68,7 +73,12 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         "Filter"
     );
 
+    private static final Set<String> RS1_FORBIDDEN_CONFIG_KEYS = Set.of(
+        "Inventory", "Upgrades", "Disks", "Items", "Fluids", "ExportItems", "ImportItems"
+    );
+
     private static final String KEY_SETTINGS = "settings";
+    private static final String KEY_RS1_NODE_CONFIG = "rs1_node_config";
     private static final String KEY_UPGRADES = "upgrades";
 
     @Override
@@ -107,22 +117,36 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         CompoundTag payload = new CompoundTag();
         Map<String, String> summary = new LinkedHashMap<>();
 
-        CompoundTag settings = new CompoundTag();
-        ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).ifPresent(full -> {
-            for (String key : WHITELISTED_CONFIG_KEYS) {
-                if (full.contains(key)) {
-                    Tag tag = full.get(key);
-                    if (tag != null) settings.put(key, tag.copy());
-                }
+        // 1. RS1 (1.12.x on 1.20.1): NetworkNode#writeConfiguration(CompoundTag)
+        Object rs1Node = getRs1Node(be);
+        if (rs1Node != null) {
+            CompoundTag nodeCfg = readRs1NodeConfig(rs1Node);
+            if (!nodeCfg.isEmpty()) {
+                payload.put(KEY_RS1_NODE_CONFIG, nodeCfg);
+                summary.put("settings", String.valueOf(nodeCfg.size()));
             }
-        });
-        if (!settings.isEmpty()) {
-            payload.put(KEY_SETTINGS, settings);
-            summary.put("settings", String.valueOf(settings.size()));
         }
 
+        // 2. RS2 (2.0.x): whitelisted BE NBT keys
+        if (!payload.contains(KEY_RS1_NODE_CONFIG)) {
+            CompoundTag settings = new CompoundTag();
+            ReflectiveBridge.readConfigViewNbt(be, ctx.level().registryAccess()).ifPresent(full -> {
+                for (String key : WHITELISTED_CONFIG_KEYS) {
+                    if (full.contains(key)) {
+                        Tag tag = full.get(key);
+                        if (tag != null) settings.put(key, tag.copy());
+                    }
+                }
+            });
+            if (!settings.isEmpty()) {
+                payload.put(KEY_SETTINGS, settings);
+                summary.put("settings", String.valueOf(settings.size()));
+            }
+        }
+
+        // 3. Physical upgrades (RS1 IItemHandler on node, or RS2 Container on BE)
         List<ConsumableRequirement> consumables = List.of();
-        if (findUpgradeContainer(be) != null) {
+        if (findUpgradeHandler(be) != null) {
             Map<ResourceLocation, Integer> upgrades = readUpgrades(be);
             payload.put(KEY_UPGRADES, UpgradeSyncHelper.saveCounts(upgrades));
             if (!upgrades.isEmpty()) {
@@ -149,16 +173,33 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
     @Override
     public ConfigDiff previewDiff(BrushContext ctx, BrushConfigData data, ApplyOptions options) {
         if (!isCompatibleTarget(ctx, data)) {
-            return ConfigDiff.incompatible("Incompatible Refined Storage 2 target");
+            return ConfigDiff.incompatible("Incompatible Refined Storage target");
         }
         BlockEntity be = ctx.blockEntity();
         if (be == null) {
-            return ConfigDiff.incompatible("Not a configurable Refined Storage 2 block");
+            return ConfigDiff.incompatible("Not a configurable Refined Storage block");
         }
         CompoundTag payload = data.virtualPayload();
         List<ConfigDiff.DiffEntry> changes = new ArrayList<>();
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
         boolean comparedAny = false;
+
+        if (payload.contains(KEY_RS1_NODE_CONFIG, Tag.TAG_COMPOUND)) {
+            Object rs1Node = getRs1Node(be);
+            if (rs1Node != null) {
+                CompoundTag wantCfg = payload.getCompound(KEY_RS1_NODE_CONFIG);
+                CompoundTag curCfg = readRs1NodeConfig(rs1Node);
+                for (String key : wantCfg.getAllKeys()) {
+                    if (RS1_FORBIDDEN_CONFIG_KEYS.contains(key) || !curCfg.contains(key)) continue;
+                    comparedAny = true;
+                    Tag curVal = curCfg.get(key);
+                    Tag wantVal = wantCfg.get(key);
+                    if (curVal == null || !curVal.equals(wantVal)) {
+                        changes.add(new ConfigDiff.DiffEntry(key, "current", "blueprint"));
+                    }
+                }
+            }
+        }
 
         if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
             CompoundTag wantSettings = payload.getCompound(KEY_SETTINGS);
@@ -173,8 +214,8 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         }
 
         if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
-            Container upgContainer = findUpgradeContainer(be);
-            if (upgContainer != null) {
+            Object upgHandler = findUpgradeHandler(be);
+            if (upgHandler != null) {
                 comparedAny = true;
                 Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
                 Map<ResourceLocation, Integer> current = readUpgrades(be);
@@ -186,15 +227,15 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         }
 
         if (!comparedAny && changes.isEmpty() && missing.isEmpty()) {
-            return ConfigDiff.incompatible("RS2 target has no matching config fields");
+            return ConfigDiff.incompatible("RS target has no matching config fields");
         }
         if (changes.isEmpty() && missing.isEmpty()) {
-            return ConfigDiff.noChange("RS2 configuration already matches");
+            return ConfigDiff.noChange("RS configuration already matches");
         }
         if (!missing.isEmpty()) {
-            return ConfigDiff.partial(changes, missing, "Missing RS2 upgrade cards");
+            return ConfigDiff.partial(changes, missing, "Missing RS upgrade cards");
         }
-        return ConfigDiff.compatible(changes, "RS2 configuration ready (" + changes.size() + " changes)");
+        return ConfigDiff.compatible(changes, "RS configuration ready (" + changes.size() + " changes)");
     }
 
     @Override
@@ -205,17 +246,39 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
     @Override
     public ApplyResult apply(BrushContext ctx, BrushConfigData data, ApplyOptions options, IConsumableProvider consumables) {
         if (!isCompatibleTarget(ctx, data)) {
-            return ApplyResult.incompatible("Incompatible Refined Storage 2 target");
+            return ApplyResult.incompatible("Incompatible Refined Storage target");
         }
         BlockEntity be = ctx.blockEntity();
         if (be == null) {
-            return ApplyResult.incompatible("Not a configurable Refined Storage 2 block");
+            return ApplyResult.incompatible("Not a configurable Refined Storage block");
         }
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag payload = data.virtualPayload();
         boolean modified = false;
         boolean comparedAny = false;
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
+        Object rs1Node = getRs1Node(be);
+
+        if (payload.contains(KEY_RS1_NODE_CONFIG, Tag.TAG_COMPOUND) && rs1Node != null) {
+            CompoundTag wantCfg = payload.getCompound(KEY_RS1_NODE_CONFIG);
+            CompoundTag curCfg = readRs1NodeConfig(rs1Node);
+            CompoundTag merged = curCfg.copy();
+            boolean nodeChanged = false;
+            for (String key : wantCfg.getAllKeys()) {
+                if (RS1_FORBIDDEN_CONFIG_KEYS.contains(key) || !curCfg.contains(key)) continue;
+                comparedAny = true;
+                Tag wantVal = wantCfg.get(key);
+                Tag curVal = curCfg.get(key);
+                if (wantVal != null && (curVal == null || !curVal.equals(wantVal))) {
+                    merged.put(key, wantVal.copy());
+                    nodeChanged = true;
+                }
+            }
+            if (nodeChanged) {
+                writeRs1NodeConfig(rs1Node, merged);
+                modified = true;
+            }
+        }
 
         if (payload.contains(KEY_SETTINGS, Tag.TAG_COMPOUND)) {
             CompoundTag patch = new CompoundTag();
@@ -237,8 +300,8 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         }
 
         if (payload.contains(KEY_UPGRADES, Tag.TAG_COMPOUND)) {
-            Container upgContainer = findUpgradeContainer(be);
-            if (upgContainer != null) {
+            Object upgHandler = findUpgradeHandler(be);
+            if (upgHandler != null) {
                 comparedAny = true;
                 if (options.applyConsumables() && !options.dryRun()) {
                     Map<ResourceLocation, Integer> desired = UpgradeSyncHelper.loadCounts(payload.getCompound(KEY_UPGRADES));
@@ -248,10 +311,13 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
                         desired,
                         current,
                         consumables,
-                        (itemId, stack) -> insertUpgrade(upgContainer, stack),
-                        (itemId, maxCount) -> extractUpgrade(upgContainer, itemId, maxCount),
+                        (itemId, stack) -> insertUpgrade(upgHandler, stack),
+                        (itemId, maxCount) -> extractUpgrade(upgHandler, itemId, maxCount),
                         missing
                     )) {
+                        if (rs1Node != null) {
+                            ReflectiveBridge.invoke(rs1Node, "markDirty");
+                        }
                         modified = true;
                     }
                 }
@@ -259,16 +325,16 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         }
 
         if (!comparedAny && !modified && missing.isEmpty()) {
-            return ApplyResult.incompatible("RS2 target has no matching config fields");
+            return ApplyResult.incompatible("RS target has no matching config fields");
         }
         if (!modified && missing.isEmpty()) {
-            return ApplyResult.noChange("RS2 configuration unchanged");
+            return ApplyResult.noChange("RS configuration unchanged");
         }
         markDirtyAndSync(ctx);
         if (!missing.isEmpty()) {
-            return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied RS2 config (missing upgrades)");
+            return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied RS config (missing upgrades)");
         }
-        return ApplyResult.success(previous, consumables.recordedDeltas(), "Applied RS2 configuration");
+        return ApplyResult.success(previous, consumables.recordedDeltas(), "Applied RS configuration");
     }
 
     @Override
@@ -277,32 +343,75 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         if (be == null || !supports(ctx)) {
             return List.of();
         }
-        Container upgContainer = findUpgradeContainer(be);
-        if (upgContainer == null) {
+        Object upgHandler = findUpgradeHandler(be);
+        if (upgHandler == null) {
             return List.of();
         }
         List<ItemStack> extracted = UpgradeSyncHelper.extractForUndo(
             UPGRADE_PREFIX,
             deltas,
-            (itemId, maxCount) -> extractUpgrade(upgContainer, itemId, maxCount)
+            (itemId, maxCount) -> extractUpgrade(upgHandler, itemId, maxCount)
         );
         if (!extracted.isEmpty()) {
+            Object rs1Node = getRs1Node(be);
+            if (rs1Node != null) {
+                ReflectiveBridge.invoke(rs1Node, "markDirty");
+            }
             markDirtyAndSync(ctx);
         }
         return extracted;
     }
 
-    private static @Nullable Container findUpgradeContainer(BlockEntity be) {
-        Object found = ReflectiveBridge.getField(be, "upgradeContainer")
-            .or(() -> ReflectiveBridge.getField(be, "upgrades"))
-            .or(() -> ReflectiveBridge.invoke(be, "getUpgradeContainer"))
-            .or(() -> ReflectiveBridge.invoke(be, "getUpgrades"))
-            .orElse(null);
-        if (found instanceof Container c) {
-            return c;
+    private static @Nullable Object getRs1Node(BlockEntity be) {
+        return ReflectiveBridge.invoke(be, "getNode").orElse(null);
+    }
+
+    private static CompoundTag readRs1NodeConfig(Object node) {
+        CompoundTag out = new CompoundTag();
+        Optional<Object> ret = ReflectiveBridge.invoke(
+            node, "writeConfiguration", new Class<?>[]{CompoundTag.class}, out
+        );
+        CompoundTag raw = (ret.isPresent() && ret.get() instanceof CompoundTag c) ? c : out;
+        CompoundTag clean = new CompoundTag();
+        for (String key : raw.getAllKeys()) {
+            if (RS1_FORBIDDEN_CONFIG_KEYS.contains(key)) {
+                continue;
+            }
+            Tag val = raw.get(key);
+            if (val != null) {
+                clean.put(key, val.copy());
+            }
         }
-        // Fallback: scan superclass hierarchy for RS2 UpgradeContainer field
-        Class<?> cursor = be.getClass();
+        return clean;
+    }
+
+    private static void writeRs1NodeConfig(Object node, CompoundTag cfg) {
+        ReflectiveBridge.invoke(node, "readConfiguration", new Class<?>[]{CompoundTag.class}, cfg);
+        ReflectiveBridge.invoke(node, "markDirty");
+    }
+
+    private static @Nullable Object findUpgradeHandler(BlockEntity be) {
+        Object onBe = findUpgradeHandlerOn(be);
+        if (onBe != null) {
+            return onBe;
+        }
+        Object rs1Node = getRs1Node(be);
+        if (rs1Node != null) {
+            return findUpgradeHandlerOn(rs1Node);
+        }
+        return null;
+    }
+
+    private static @Nullable Object findUpgradeHandlerOn(Object target) {
+        Object found = ReflectiveBridge.invoke(target, "getUpgradeContainer")
+            .or(() -> ReflectiveBridge.invoke(target, "getUpgrades"))
+            .or(() -> ReflectiveBridge.getField(target, "upgradeContainer"))
+            .or(() -> ReflectiveBridge.getField(target, "upgrades"))
+            .orElse(null);
+        if (isSupportedHandler(found)) {
+            return found;
+        }
+        Class<?> cursor = target.getClass();
         while (cursor != null && cursor != Object.class && cursor != BlockEntity.class) {
             for (Field f : cursor.getDeclaredFields()) {
                 String fname = f.getName().toLowerCase(Locale.ROOT);
@@ -311,9 +420,9 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
                 }
                 try {
                     f.setAccessible(true);
-                    Object val = f.get(be);
-                    if (val instanceof Container c) {
-                        return c;
+                    Object val = f.get(target);
+                    if (isSupportedHandler(val)) {
+                        return val;
                     }
                 } catch (Throwable ignored) {
                 }
@@ -323,51 +432,98 @@ public final class RefinedStorage2Adapter implements IConfigAdapter {
         return null;
     }
 
+    private static boolean isSupportedHandler(@Nullable Object obj) {
+        return obj instanceof Container || obj instanceof IItemHandler;
+    }
+
     private static Map<ResourceLocation, Integer> readUpgrades(BlockEntity be) {
         Map<ResourceLocation, Integer> counts = new LinkedHashMap<>();
-        Container container = findUpgradeContainer(be);
-        if (container == null) {
-            return counts;
-        }
-        for (int i = 0; i < container.getContainerSize(); i++) {
-            ItemStack stack = container.getItem(i);
-            if (!stack.isEmpty()) {
-                ResourceLocation id = ReflectiveBridge.itemId(stack);
-                if (id != null) {
-                    counts.merge(id, stack.getCount(), Integer::sum);
+        Object handler = findUpgradeHandler(be);
+        if (handler instanceof Container container) {
+            for (int i = 0; i < container.getContainerSize(); i++) {
+                ItemStack stack = container.getItem(i);
+                if (!stack.isEmpty()) {
+                    ResourceLocation id = ReflectiveBridge.itemId(stack);
+                    if (id != null) {
+                        counts.merge(id, stack.getCount(), Integer::sum);
+                    }
+                }
+            }
+        } else if (handler instanceof IItemHandler itemHandler) {
+            for (int i = 0; i < itemHandler.getSlots(); i++) {
+                ItemStack stack = itemHandler.getStackInSlot(i);
+                if (!stack.isEmpty()) {
+                    ResourceLocation id = ReflectiveBridge.itemId(stack);
+                    if (id != null) {
+                        counts.merge(id, stack.getCount(), Integer::sum);
+                    }
                 }
             }
         }
         return counts;
     }
 
-    private static int insertUpgrade(Container container, ItemStack stack) {
-        int remaining = stack.getCount();
-        for (int i = 0; i < container.getContainerSize() && remaining > 0; i++) {
-            ItemStack existing = container.getItem(i);
-            if (existing.isEmpty() && container.canPlaceItem(i, stack)) {
-                int add = Math.min(remaining, Math.min(container.getMaxStackSize(), stack.getMaxStackSize()));
-                container.setItem(i, stack.copyWithCount(add));
-                remaining -= add;
-            }
+    private static int insertUpgrade(Object handler, ItemStack stack) {
+        if (stack.isEmpty()) {
+            return 0;
         }
-        return stack.getCount() - remaining;
+        if (handler instanceof Container container) {
+            int remaining = stack.getCount();
+            for (int i = 0; i < container.getContainerSize() && remaining > 0; i++) {
+                ItemStack existing = container.getItem(i);
+                if (existing.isEmpty() && container.canPlaceItem(i, stack)) {
+                    int add = Math.min(remaining, Math.min(container.getMaxStackSize(), stack.getMaxStackSize()));
+                    container.setItem(i, stack.copyWithCount(add));
+                    remaining -= add;
+                }
+            }
+            return stack.getCount() - remaining;
+        }
+        if (handler instanceof IItemHandler itemHandler) {
+            int original = stack.getCount();
+            ItemStack remaining = stack.copy();
+            for (int i = 0; i < itemHandler.getSlots() && !remaining.isEmpty(); i++) {
+                remaining = itemHandler.insertItem(i, remaining, false);
+            }
+            return original - remaining.getCount();
+        }
+        return 0;
     }
 
-    private static ItemStack extractUpgrade(Container container, ResourceLocation itemId, int maxCount) {
+    private static ItemStack extractUpgrade(Object handler, ResourceLocation itemId, int maxCount) {
+        if (maxCount <= 0) {
+            return ItemStack.EMPTY;
+        }
         int needed = maxCount;
         ItemStack acc = ItemStack.EMPTY;
-        for (int i = 0; i < container.getContainerSize() && needed > 0; i++) {
-            ItemStack stack = container.getItem(i);
-            if (stack.isEmpty() || !itemId.equals(ReflectiveBridge.itemId(stack))) continue;
-            int take = Math.min(needed, stack.getCount());
-            ItemStack removed = container.removeItem(i, take);
-            if (!removed.isEmpty()) {
-                if (acc.isEmpty()) acc = removed;
-                else acc.grow(removed.getCount());
-                needed -= removed.getCount();
+        if (handler instanceof Container container) {
+            for (int i = 0; i < container.getContainerSize() && needed > 0; i++) {
+                ItemStack stack = container.getItem(i);
+                if (stack.isEmpty() || !itemId.equals(ReflectiveBridge.itemId(stack))) continue;
+                int take = Math.min(needed, stack.getCount());
+                ItemStack removed = container.removeItem(i, take);
+                if (!removed.isEmpty()) {
+                    if (acc.isEmpty()) acc = removed;
+                    else acc.grow(removed.getCount());
+                    needed -= removed.getCount();
+                }
             }
+            return acc;
         }
-        return acc;
+        if (handler instanceof IItemHandler itemHandler) {
+            for (int i = 0; i < itemHandler.getSlots() && needed > 0; i++) {
+                ItemStack stack = itemHandler.getStackInSlot(i);
+                if (stack.isEmpty() || !itemId.equals(ReflectiveBridge.itemId(stack))) continue;
+                int take = Math.min(needed, stack.getCount());
+                ItemStack removed = itemHandler.extractItem(i, take, false);
+                if (!removed.isEmpty()) {
+                    if (acc.isEmpty()) acc = removed.copy();
+                    else acc.grow(removed.getCount());
+                    needed -= removed.getCount();
+                }
+            }
+            return acc;
+        }
+        return ItemStack.EMPTY;
     }
 }
