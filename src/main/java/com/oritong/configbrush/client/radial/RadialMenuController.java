@@ -33,6 +33,7 @@ public final class RadialMenuController {
     private static final float SELECTED_OFFSET = 6.0F;
 
     private static boolean open = false;
+    private static boolean suppressSelectOnClose = false;
     private static int selectedSlot = 0;
     private static InteractionHand activeHand = InteractionHand.MAIN_HAND;
     private static double vx = 0.0D;
@@ -117,6 +118,7 @@ public final class RadialMenuController {
             int sector = ((int) Math.floor(((deg + 22.5D) % 360.0D) / 45.0D)) % SLOT_COUNT;
             if (sector != selectedSlot) {
                 selectedSlot = sector;
+                suppressSelectOnClose = false;
                 playSectorTickSound(sector);
             }
         }
@@ -127,10 +129,17 @@ public final class RadialMenuController {
             return;
         }
         selectedSlot = BrushStorageComponent.normalizeSlot(selectedSlot + delta);
+        suppressSelectOnClose = false;
         double rad = Math.toRadians(selectedSlot * 45.0D - 90.0D);
         vx = Math.cos(rad) * (DEADZONE + 8.0D);
         vy = Math.sin(rad) * (DEADZONE + 8.0D);
         playSectorTickSound(selectedSlot);
+    }
+
+    public static void markUtilityKeyUsed() {
+        if (open) {
+            suppressSelectOnClose = true;
+        }
     }
 
     public static void onLeftClick() {
@@ -187,6 +196,7 @@ public final class RadialMenuController {
 
         if (!open && wantOpen) {
             open = true;
+            suppressSelectOnClose = false;
             activeHand = heldHand;
             ItemStack brushStack = mc.player.getItemInHand(heldHand);
             BrushStorageComponent storage = BrushComponents.get(brushStack);
@@ -197,9 +207,11 @@ public final class RadialMenuController {
             playOpenSound();
         } else if (open && !wantOpen) {
             open = false;
+            boolean shouldSelect = !suppressSelectOnClose;
+            suppressSelectOnClose = false;
             vx = 0.0D;
             vy = 0.0D;
-            if (inWorld && heldHand != null) {
+            if (shouldSelect && inWorld && heldHand != null) {
                 BrushNetwork.sendToServer(C2SBrushActionPacket.forSlot(
                     C2SBrushActionPacket.Action.SELECT_PRESET,
                     heldHand,
@@ -235,6 +247,7 @@ public final class RadialMenuController {
 
     public static void forceClose() {
         open = false;
+        suppressSelectOnClose = false;
         vx = 0.0D;
         vy = 0.0D;
         openProgress = 0.0F;

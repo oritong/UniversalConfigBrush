@@ -197,6 +197,10 @@ public class UniversalConfigBrushItem extends Item {
                 .withStyle(ChatFormatting.GRAY));
             builder.line(Component.translatable("tooltip.config_brush.control.radial")
                 .withStyle(ChatFormatting.GRAY));
+            builder.line(Component.translatable("tooltip.config_brush.control.relative_facing")
+                .withStyle(ChatFormatting.GRAY));
+            builder.line(Component.translatable("tooltip.config_brush.control.consumables")
+                .withStyle(ChatFormatting.GRAY));
             builder.line(Component.translatable("tooltip.config_brush.control.undo")
                 .withStyle(ChatFormatting.GRAY));
 

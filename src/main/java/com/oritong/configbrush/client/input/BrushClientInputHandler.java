@@ -70,16 +70,40 @@ public final class BrushClientInputHandler {
         if (mc.player == null || mc.level == null || mc.screen != null) {
             return;
         }
-        if (!BrushKeyMappings.isUndoKeyPress(event)) {
-            return;
-        }
         InteractionHand hand = BrushItemAccess.findHeldBrushHand(mc.player);
         if (hand == null) {
             return;
         }
-        lastRawUndoTick = mc.level.getGameTime();
-        drainUndoClicks();
-        BrushNetwork.sendToServer(new C2SUndoPacket(hand));
+        if (BrushKeyMappings.isUndoKeyPress(event)) {
+            lastRawUndoTick = mc.level.getGameTime();
+            drainUndoClicks();
+            BrushNetwork.sendToServer(new C2SUndoPacket(hand));
+            return;
+        }
+        if (event.getAction() == GLFW.GLFW_PRESS && isAltToggleContext(mc, event)) {
+            if (event.getKey() == GLFW.GLFW_KEY_R) {
+                RadialMenuController.markUtilityKeyUsed();
+                BrushNetwork.sendToServer(C2SBrushActionPacket.of(
+                    C2SBrushActionPacket.Action.TOGGLE_RELATIVE_FACING, hand
+                ));
+            } else if (event.getKey() == GLFW.GLFW_KEY_C) {
+                RadialMenuController.markUtilityKeyUsed();
+                BrushNetwork.sendToServer(C2SBrushActionPacket.of(
+                    C2SBrushActionPacket.Action.TOGGLE_CONSUMABLES, hand
+                ));
+            }
+        }
+    }
+
+    private static boolean isAltToggleContext(Minecraft mc, InputEvent.Key event) {
+        int mods = event.getModifiers();
+        if ((mods & GLFW.GLFW_MOD_CONTROL) != 0 || Screen.hasControlDown()) {
+            return false;
+        }
+        return RadialMenuController.isOpen()
+            || BrushKeyMappings.isRadialKeyHeld(mc)
+            || (mods & GLFW.GLFW_MOD_ALT) != 0
+            || Screen.hasAltDown();
     }
 
     public static void onMouseButtonPre(InputEvent.MouseButton.Pre event) {

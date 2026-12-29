@@ -21,6 +21,8 @@ item_ids:
 | **Sneak + Left-Click** | Cycle painting mode |
 | **Hold <KeyBind id="key.config_brush.radial_menu" />** | Open 8-slot preset radial |
 | **Sneak + Scroll** | Cycle saved presets |
+| **Alt + R** | Toggle relative facing |
+| **Alt + C** | Toggle auto-insert items |
 | **<KeyBind id="key.config_brush.undo" />** | Undo last stroke |
 
 > On multipart blocks (such as cable panels or stacked pipes), aim directly at the specific part to copy or apply it individually.
@@ -39,6 +41,7 @@ Hold <KeyBind id="key.config_brush.radial_menu" /> and aim at a slot:
 
 - **Left-Click**: Save the active configuration into that slot.
 - **Right-Click**: Clear that slot.
+- **R / C**: Toggle relative facing / auto-insert items without switching presets on release.
 - **Release Key**: Load the highlighted preset.
 
 ## Preview Outlines
