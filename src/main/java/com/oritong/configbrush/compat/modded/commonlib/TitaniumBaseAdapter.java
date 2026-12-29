@@ -553,10 +553,8 @@ public final class TitaniumBaseAdapter implements IConfigAdapter {
             if (filter == null) continue;
             Object nameObj = ReflectiveBridge.invoke(filter, "getName").orElse(null);
             if (!(nameObj instanceof String name) || name.isEmpty()) continue;
-            Object nbt = ReflectiveBridge.invoke(
-                filter, "serializeNBT", new Class<?>[]{RegistryAccess.class}, registries
-            ).orElse(null);
-            if (nbt instanceof CompoundTag tag) {
+            CompoundTag tag = serializeNbtCompat(filter, registries);
+            if (tag != null) {
                 out.put(name, tag);
             }
         }
@@ -578,16 +576,13 @@ public final class TitaniumBaseAdapter implements IConfigAdapter {
             Object nameObj = ReflectiveBridge.invoke(filter, "getName").orElse(null);
             if (!(nameObj instanceof String name) || !wantFilters.contains(name, Tag.TAG_COMPOUND)) continue;
             CompoundTag want = wantFilters.getCompound(name);
-            Object curObj = ReflectiveBridge.invoke(
-                filter, "serializeNBT", new Class<?>[]{RegistryAccess.class}, registries
-            ).orElse(null);
-            if (curObj instanceof CompoundTag cur && cur.equals(want)) {
+            CompoundTag cur = serializeNbtCompat(filter, registries);
+            if (cur != null && cur.equals(want)) {
                 continue;
             }
-            ReflectiveBridge.invoke(
-                filter, "deserializeNBT", new Class<?>[]{RegistryAccess.class, CompoundTag.class}, registries, want.copy()
-            );
-            changed = true;
+            if (deserializeNbtCompat(filter, want.copy(), registries)) {
+                changed = true;
+            }
         }
         return changed;
     }
@@ -600,10 +595,8 @@ public final class TitaniumBaseAdapter implements IConfigAdapter {
         if (manager == null) {
             return new CompoundTag();
         }
-        Object serialized = ReflectiveBridge.invoke(
-            manager, "serializeNBT", new Class<?>[]{RegistryAccess.class}, registries
-        ).orElse(null);
-        return serialized instanceof CompoundTag tag ? tag : new CompoundTag();
+        CompoundTag tag = serializeNbtCompat(manager, registries);
+        return tag != null ? tag : new CompoundTag();
     }
 
     private static boolean writeRedstoneManager(BlockEntity be, CompoundTag want, RegistryAccess registries) {
@@ -614,15 +607,37 @@ public final class TitaniumBaseAdapter implements IConfigAdapter {
         if (manager == null) {
             return false;
         }
-        Object curObj = ReflectiveBridge.invoke(
-            manager, "serializeNBT", new Class<?>[]{RegistryAccess.class}, registries
-        ).orElse(null);
-        if (curObj instanceof CompoundTag cur && cur.getString("Name").equals(want.getString("Name"))) {
+        CompoundTag cur = serializeNbtCompat(manager, registries);
+        if (cur != null && cur.getString("Name").equals(want.getString("Name"))) {
             return false;
         }
-        ReflectiveBridge.invoke(
-            manager, "deserializeNBT", new Class<?>[]{RegistryAccess.class, CompoundTag.class}, registries, want.copy()
+        return deserializeNbtCompat(manager, want.copy(), registries);
+    }
+
+    private static @Nullable CompoundTag serializeNbtCompat(Object target, RegistryAccess registries) {
+        Object res = ReflectiveBridge.invoke(target, "serializeNBT").orElse(null);
+        if (res instanceof CompoundTag tag) {
+            return tag;
+        }
+        res = ReflectiveBridge.invoke(
+            target, "serializeNBT", new Class<?>[]{RegistryAccess.class}, registries
+        ).orElse(null);
+        return res instanceof CompoundTag tag ? tag : null;
+    }
+
+    private static boolean deserializeNbtCompat(Object target, CompoundTag tag, RegistryAccess registries) {
+        var m120 = ReflectiveBridge.findMethod(target.getClass(), "deserializeNBT", CompoundTag.class);
+        if (m120.isPresent()) {
+            ReflectiveBridge.invokeMethod(m120.get(), target, tag);
+            return true;
+        }
+        var m121 = ReflectiveBridge.findMethod(
+            target.getClass(), "deserializeNBT", RegistryAccess.class, CompoundTag.class
         );
-        return true;
+        if (m121.isPresent()) {
+            ReflectiveBridge.invokeMethod(m121.get(), target, registries, tag);
+            return true;
+        }
+        return false;
     }
 }

@@ -13,9 +13,9 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.fml.ModLoadingContext;
 import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.DistExecutor;
 import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
-import net.minecraftforge.fml.loading.FMLEnvironment;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,9 +46,7 @@ public final class ConfigBrushMod {
 
         modBus.addListener(this::onCommonSetup);
 
-        if (FMLEnvironment.dist == Dist.CLIENT) {
-            ConfigBrushClient.init(modBus);
-        }
+        DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> ConfigBrushClient.init(modBus));
     }
 
     private void onCommonSetup(FMLCommonSetupEvent event) {

@@ -145,13 +145,7 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
 
         // 1. Native IConfigCardAccess capability export (sanitized)
         if (cardAccess != null) {
-            Object rawObj = ReflectiveBridge.invoke(
-                cardAccess,
-                "getConfigurationData",
-                new Class<?>[]{net.minecraft.core.RegistryAccess.class, Player.class},
-                ctx.level().registryAccess(),
-                ctx.player()
-            ).orElse(null);
+            Object rawObj = invokeGetConfigurationData(cardAccess, ctx.level().registryAccess(), ctx.player());
             if (rawObj instanceof CompoundTag rawTag && !rawTag.isEmpty()) {
                 CompoundTag sanitized = sanitizeConfigCardData(rawTag);
                 if (!sanitized.isEmpty()) {
@@ -436,15 +430,8 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             if (be != null && payload.contains(KEY_SIDES) && ReflectiveBridge.isInstance(be, CLS_SIDE_CONFIG)) {
                 sanitized.remove("component_config");
             }
-            if (!sanitized.isEmpty()) {
-                ReflectiveBridge.invoke(
-                    cardAccess,
-                    "setConfigurationData",
-                    new Class<?>[]{net.minecraft.core.RegistryAccess.class, Player.class, CompoundTag.class},
-                    ctx.level().registryAccess(),
-                    ctx.player(),
-                    sanitized
-                );
+            if (!sanitized.isEmpty()
+                && invokeSetConfigurationData(cardAccess, ctx.level().registryAccess(), ctx.player(), sanitized)) {
                 cardApplied = true;
                 modified = true;
             }
@@ -652,6 +639,49 @@ public final class MekanismConfigAdapter implements IConfigAdapter {
             return be;
         }
         return null;
+    }
+
+    private static @Nullable Object invokeGetConfigurationData(
+        Object cardAccess,
+        net.minecraft.core.RegistryAccess registries,
+        @Nullable Player player
+    ) {
+        // Mekanism 10.4 (1.20.1) uses getConfigurationData(Player); fall back to 1.21 signature if present.
+        Optional<Object> v120 = ReflectiveBridge.invoke(
+            cardAccess, "getConfigurationData", new Class<?>[]{Player.class}, player
+        );
+        if (v120.isPresent()) {
+            return v120.get();
+        }
+        return ReflectiveBridge.invoke(
+            cardAccess,
+            "getConfigurationData",
+            new Class<?>[]{net.minecraft.core.RegistryAccess.class, Player.class},
+            registries,
+            player
+        ).orElse(null);
+    }
+
+    private static boolean invokeSetConfigurationData(
+        Object cardAccess,
+        net.minecraft.core.RegistryAccess registries,
+        @Nullable Player player,
+        CompoundTag data
+    ) {
+        // Mekanism 10.4 (1.20.1) uses setConfigurationData(Player, CompoundTag); fall back to 1.21 signature.
+        var m120 = ReflectiveBridge.findMethod(cardAccess.getClass(), "setConfigurationData", Player.class, CompoundTag.class);
+        if (m120.isPresent()) {
+            ReflectiveBridge.invokeMethod(m120.get(), cardAccess, player, data);
+            return true;
+        }
+        var m121 = ReflectiveBridge.findMethod(
+            cardAccess.getClass(), "setConfigurationData", net.minecraft.core.RegistryAccess.class, Player.class, CompoundTag.class
+        );
+        if (m121.isPresent()) {
+            ReflectiveBridge.invokeMethod(m121.get(), cardAccess, registries, player, data);
+            return true;
+        }
+        return false;
     }
 
     private static boolean isCardDataCompatible(Object cardAccess, CompoundTag payload) {

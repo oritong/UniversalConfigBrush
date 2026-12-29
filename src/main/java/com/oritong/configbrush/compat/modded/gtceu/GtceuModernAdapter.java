@@ -46,6 +46,7 @@ public final class GtceuModernAdapter implements IConfigAdapter {
     public static final ResourceLocation ID = new ResourceLocation("config_brush", "gtceu_modern");
 
     public static final String CLS_ICOPYABLE = "com.gregtechceu.gtceu.api.blockentity.ICopyable";
+    public static final String CLS_IMACHINE_BE = "com.gregtechceu.gtceu.api.machine.IMachineBlockEntity";
     public static final String CLS_META_MACHINE = "com.gregtechceu.gtceu.api.machine.MetaMachine";
     public static final String CLS_PIPE_BE = "com.gregtechceu.gtceu.api.blockentity.PipeBlockEntity";
     public static final String COVER_SLOT_PREFIX = "gtceu_cover";
@@ -83,14 +84,31 @@ public final class GtceuModernAdapter implements IConfigAdapter {
         return PRIORITY_NATIVE_MOD;
     }
 
+    private static @Nullable Object resolveCopyableTarget(BrushContext ctx) {
+        BlockEntity be = ctx.blockEntity();
+        if (be == null) {
+            return null;
+        }
+        // In GTCEu Modern 1.20.1, machines live inside IMachineBlockEntity#getMetaMachine(), not as BlockEntity subclasses.
+        if (ReflectiveBridge.isInstance(be, CLS_IMACHINE_BE)) {
+            Object machine = ReflectiveBridge.invoke(be, "getMetaMachine").orElse(null);
+            if (machine != null
+                && ReflectiveBridge.isInstance(machine, CLS_ICOPYABLE)
+                && ReflectiveBridge.isInstance(machine, CLS_META_MACHINE)) {
+                return machine;
+            }
+        }
+        if (ReflectiveBridge.isInstance(be, CLS_ICOPYABLE)
+            && (ReflectiveBridge.isInstance(be, CLS_META_MACHINE)
+                || ReflectiveBridge.isInstance(be, CLS_PIPE_BE))) {
+            return be;
+        }
+        return null;
+    }
+
     @Override
     public boolean supports(BrushContext ctx) {
-        BlockEntity be = ctx.blockEntity();
-        if (be == null || !ReflectiveBridge.isInstance(be, CLS_ICOPYABLE)) {
-            return false;
-        }
-        return ReflectiveBridge.isInstance(be, CLS_META_MACHINE)
-            || ReflectiveBridge.isInstance(be, CLS_PIPE_BE);
+        return resolveCopyableTarget(ctx) != null;
     }
 
     @Override
@@ -98,30 +116,30 @@ public final class GtceuModernAdapter implements IConfigAdapter {
         if (!IConfigAdapter.super.isCompatibleTarget(targetCtx, data)) {
             return false;
         }
-        BlockEntity be = targetCtx.blockEntity();
-        if (be == null || !ReflectiveBridge.isInstance(be, CLS_ICOPYABLE)) {
+        Object target = resolveCopyableTarget(targetCtx);
+        if (target == null) {
             return false;
         }
         String kind = data.virtualPayload().getString(KEY_KIND);
         if (KIND_MACHINE.equals(kind)) {
-            return ReflectiveBridge.isInstance(be, CLS_META_MACHINE);
+            return ReflectiveBridge.isInstance(target, CLS_META_MACHINE);
         }
         if (KIND_PIPE.equals(kind)) {
-            return ReflectiveBridge.isInstance(be, CLS_PIPE_BE);
+            return ReflectiveBridge.isInstance(target, CLS_PIPE_BE);
         }
         return false;
     }
 
     @Override
     public Optional<BrushConfigData> capture(BrushContext ctx) {
-        BlockEntity be = ctx.blockEntity();
-        if (be == null || !supports(ctx)) {
+        Object target = resolveCopyableTarget(ctx);
+        if (target == null) {
             return Optional.empty();
         }
 
-        boolean isMachine = ReflectiveBridge.isInstance(be, CLS_META_MACHINE);
+        boolean isMachine = ReflectiveBridge.isInstance(target, CLS_META_MACHINE);
         CompoundTag configTag = new CompoundTag();
-        ReflectiveBridge.invoke(be, "copyConfig", new Class<?>[]{CompoundTag.class}, configTag);
+        ReflectiveBridge.invoke(target, "copyConfig", new Class<?>[]{CompoundTag.class}, configTag);
         if (configTag.isEmpty()) {
             return Optional.empty();
         }
@@ -133,7 +151,7 @@ public final class GtceuModernAdapter implements IConfigAdapter {
             payload.putString(KEY_SOURCE_FACING, configTag.getString(KEY_FACING));
         }
 
-        List<ConsumableRequirement> consumables = collectRequiredCovers(be);
+        List<ConsumableRequirement> consumables = collectRequiredCovers(target);
         Map<String, String> summary = buildSummary(isMachine, configTag, consumables.size());
 
         BrushConfigData candidate = new BrushConfigData(
@@ -153,13 +171,13 @@ public final class GtceuModernAdapter implements IConfigAdapter {
         if (!isCompatibleTarget(ctx, data)) {
             return ConfigDiff.incompatible("Incompatible GTCEu Modern target");
         }
-        BlockEntity be = ctx.blockEntity();
-        if (be == null) {
+        Object target = resolveCopyableTarget(ctx);
+        if (target == null) {
             return ConfigDiff.incompatible("Not a GTCEu Modern machine or pipe");
         }
 
         CompoundTag currentTag = new CompoundTag();
-        ReflectiveBridge.invoke(be, "copyConfig", new Class<?>[]{CompoundTag.class}, currentTag);
+        ReflectiveBridge.invoke(target, "copyConfig", new Class<?>[]{CompoundTag.class}, currentTag);
         CompoundTag desiredTag = resolveEffectiveConfigTag(ctx, data, options, true);
 
         List<ConfigDiff.DiffEntry> changes = diffConfigTags(currentTag, desiredTag, options.applyConsumables());
@@ -184,8 +202,8 @@ public final class GtceuModernAdapter implements IConfigAdapter {
         if (!isCompatibleTarget(ctx, data)) {
             return ApplyResult.incompatible("Incompatible GTCEu Modern target");
         }
-        BlockEntity be = ctx.blockEntity();
-        if (be == null) {
+        Object target = resolveCopyableTarget(ctx);
+        if (target == null) {
             return ApplyResult.incompatible("Not a GTCEu Modern machine or pipe");
         }
         if (!(ctx.player() instanceof ServerPlayer serverPlayer)) {
@@ -194,7 +212,7 @@ public final class GtceuModernAdapter implements IConfigAdapter {
 
         BrushConfigData previous = capture(ctx).orElse(null);
         CompoundTag currentTag = new CompoundTag();
-        ReflectiveBridge.invoke(be, "copyConfig", new Class<?>[]{CompoundTag.class}, currentTag);
+        ReflectiveBridge.invoke(target, "copyConfig", new Class<?>[]{CompoundTag.class}, currentTag);
 
         boolean applyCovers = options.applyConsumables() && !data.consumables().isEmpty();
         boolean partialMissingCover = false;
@@ -250,7 +268,7 @@ public final class GtceuModernAdapter implements IConfigAdapter {
         }
 
         ReflectiveBridge.invoke(
-            be,
+            target,
             "pasteConfig",
             new Class<?>[]{ServerPlayer.class, CompoundTag.class},
             serverPlayer,
@@ -327,8 +345,8 @@ public final class GtceuModernAdapter implements IConfigAdapter {
     }
 
     @SuppressWarnings("unchecked")
-    private static List<ConsumableRequirement> collectRequiredCovers(BlockEntity be) {
-        Object res = ReflectiveBridge.invoke(be, "getItemsRequiredToPaste").orElse(null);
+    private static List<ConsumableRequirement> collectRequiredCovers(Object copyableTarget) {
+        Object res = ReflectiveBridge.invoke(copyableTarget, "getItemsRequiredToPaste").orElse(null);
         if (!(res instanceof List<?> rawList) || rawList.isEmpty()) {
             return List.of();
         }

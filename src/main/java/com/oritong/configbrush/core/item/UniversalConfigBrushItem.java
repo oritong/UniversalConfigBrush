@@ -21,6 +21,8 @@ import net.minecraft.world.item.TooltipFlag;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.fml.loading.FMLEnvironment;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
@@ -178,7 +180,7 @@ public class UniversalConfigBrushItem extends Item {
             storage.filledPresetCount(), BrushStorageComponent.PRESET_COUNT)
             .withStyle(ChatFormatting.GRAY));
 
-        if (!net.minecraft.client.gui.screens.Screen.hasShiftDown()) {
+        if (!isClientShiftDown()) {
             builder.line(Component.translatable("tooltip.config_brush.hold_shift")
                 .withStyle(ChatFormatting.DARK_GRAY, ChatFormatting.ITALIC));
         } else {
@@ -227,5 +229,18 @@ public class UniversalConfigBrushItem extends Item {
         }
 
         builder.appendTo(tooltipComponents);
+    }
+
+    private static boolean isClientShiftDown() {
+        if (FMLEnvironment.dist != Dist.CLIENT) {
+            return false;
+        }
+        return ClientShiftCheck.isShiftDown();
+    }
+
+    private static final class ClientShiftCheck {
+        private static boolean isShiftDown() {
+            return net.minecraft.client.gui.screens.Screen.hasShiftDown();
+        }
     }
 }

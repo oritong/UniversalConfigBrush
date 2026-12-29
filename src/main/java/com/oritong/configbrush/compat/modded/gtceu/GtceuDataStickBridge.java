@@ -1,12 +1,18 @@
 package com.oritong.configbrush.compat.modded.gtceu;
 
+import com.oritong.configbrush.api.BrushSoundCue;
+import com.oritong.configbrush.api.CompatibilityStatus;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
+import com.oritong.configbrush.core.security.BrushPermissionGuard;
+import com.oritong.configbrush.network.BrushNetwork;
+import com.oritong.configbrush.network.S2CBrushFeedbackPacket;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -43,6 +49,8 @@ public final class GtceuDataStickBridge {
     private static final ResourceLocation DATA_STICK_ID = new ResourceLocation("gtceu", "data_stick");
     private static final String CLS_DATA_STICK_INTERACTABLE =
         "com.gregtechceu.gtceu.api.machine.feature.IDataStickInteractable";
+    private static final String CLS_IMACHINE_BE =
+        "com.gregtechceu.gtceu.api.machine.IMachineBlockEntity";
     private static final String CLS_META_MACHINE =
         "com.gregtechceu.gtceu.api.machine.MetaMachine";
     private static final String CLS_COVERABLE =
@@ -93,6 +101,20 @@ public final class GtceuDataStickBridge {
             return null;
         }
 
+        boolean isShiftCheck = context.isSecondaryUseActive() || player.isShiftKeyDown();
+        if (level instanceof ServerLevel serverLevel) {
+            boolean allowed = isShiftCheck
+                ? BrushPermissionGuard.canCapture(player, serverLevel, pos)
+                : BrushPermissionGuard.canApplySingleOrDrag(player, serverLevel, pos);
+            if (!allowed) {
+                BrushNetwork.sendToPlayer(player, S2CBrushFeedbackPacket.singleBlock(
+                    BrushSoundCue.FAILED, 0, pos, CompatibilityStatus.REJECTED_NO_PERMISSION,
+                    "message.config_brush.no_permission"
+                ));
+                return InteractionResult.CONSUME;
+            }
+        }
+
         // Respect GTM MachineOwner protection on MetaMachines.
         if (target.ownerMachine != null && !canOpenOwnerMachine(player, target.ownerMachine)) {
             return InteractionResult.FAIL;
@@ -135,21 +157,34 @@ public final class GtceuDataStickBridge {
             return null;
         }
 
+        // Unwrap MetaMachine from IMachineBlockEntity on GTCEu Modern 1.20.1.
+        Object host = be;
+        if (ReflectiveBridge.isInstance(be, CLS_IMACHINE_BE)) {
+            Object machine = ReflectiveBridge.invoke(be, "getMetaMachine").orElse(null);
+            if (machine != null) {
+                host = machine;
+            }
+        }
+        Object ownerMachine = ReflectiveBridge.isInstance(host, CLS_META_MACHINE) ? host : null;
+
         // Check cover on clicked face first (mirrors GTM DataItemBehavior.onItemUseFirst).
-        if (face != null && ReflectiveBridge.isInstance(be, CLS_COVERABLE)) {
-            Object coverContainer = ReflectiveBridge.invoke(be, "getCoverContainer").orElse(null);
+        if (face != null) {
+            Object coverContainer = ReflectiveBridge.invoke(host, "getCoverContainer").orElse(null);
+            if (coverContainer == null && host != be && ReflectiveBridge.isInstance(be, CLS_COVERABLE)) {
+                coverContainer = ReflectiveBridge.invoke(be, "getCoverContainer").orElse(null);
+            }
             Object cover = coverContainer != null
                 ? ReflectiveBridge.invoke(coverContainer, "getCoverAtSide", new Class<?>[]{Direction.class}, face).orElse(null)
-                : ReflectiveBridge.invoke(be, "getCoverAtSide", new Class<?>[]{Direction.class}, face).orElse(null);
+                : (ReflectiveBridge.isInstance(host, CLS_COVERABLE)
+                    ? ReflectiveBridge.invoke(host, "getCoverAtSide", new Class<?>[]{Direction.class}, face).orElse(null)
+                    : null);
             if (cover != null && ReflectiveBridge.isInstance(cover, CLS_DATA_STICK_INTERACTABLE)) {
-                Object ownerMachine = ReflectiveBridge.isInstance(be, CLS_META_MACHINE) ? be : null;
                 return new Target(cover, ownerMachine);
             }
         }
 
-        if (ReflectiveBridge.isInstance(be, CLS_META_MACHINE)
-            && ReflectiveBridge.isInstance(be, CLS_DATA_STICK_INTERACTABLE)) {
-            return new Target(be, be);
+        if (ownerMachine != null && ReflectiveBridge.isInstance(host, CLS_DATA_STICK_INTERACTABLE)) {
+            return new Target(host, ownerMachine);
         }
         return null;
     }

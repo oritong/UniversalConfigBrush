@@ -366,9 +366,12 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
 
         long now = level.getGameTime();
         int cooldown = ConfigBrushServerConfig.dragPaintTickCooldown();
-        boolean withinCooldown = stroke.lastBatchGameTime != Long.MIN_VALUE
+        // Allow 1-tick network jitter and never silently drop the final targets of a finishing stroke.
+        int effectiveCooldown = Math.max(0, cooldown - 1);
+        boolean withinCooldown = !packet.finishStroke()
+            && stroke.lastBatchGameTime != Long.MIN_VALUE
             && now >= stroke.lastBatchGameTime
-            && (now - stroke.lastBatchGameTime) < cooldown;
+            && (now - stroke.lastBatchGameTime) < effectiveCooldown;
 
         List<S2CBrushFeedbackPacket.HighlightEntry> highlights = new ArrayList<>();
         int appliedCount = 0;

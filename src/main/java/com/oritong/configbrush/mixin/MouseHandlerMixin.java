@@ -28,7 +28,7 @@ public abstract class MouseHandlerMixin {
     private SmoothDouble smoothTurnY;
 
     @Inject(method = "turnPlayer", at = @At("HEAD"), cancellable = true)
-    private void configBrush$lockCameraForRadial(double movementTime, CallbackInfo ci) {
+    private void configBrush$lockCameraForRadial(CallbackInfo ci) {
         if (RadialMenuController.isOpen()) {
             RadialMenuController.onMouseDelta(this.accumulatedDX, this.accumulatedDY);
             this.accumulatedDX = 0.0D;

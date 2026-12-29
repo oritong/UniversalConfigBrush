@@ -396,6 +396,7 @@ public final class ReflectiveBridge {
                 merged.put(key, patch.get(key).copy());
             }
             be.load(merged);
+            be.setChanged();
         } catch (Throwable ignored) {
         }
     }

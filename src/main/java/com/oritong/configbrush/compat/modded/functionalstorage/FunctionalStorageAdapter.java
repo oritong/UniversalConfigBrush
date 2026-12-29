@@ -90,10 +90,8 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
         // 2. DrawerOptions (render toggles)
         Object drawerOptions = ReflectiveBridge.invoke(be, "getDrawerOptions").orElse(null);
         if (drawerOptions != null) {
-            Object serialized = ReflectiveBridge.invoke(
-                drawerOptions, "serializeNBT", new Class<?>[]{net.minecraft.core.RegistryAccess.class}, ctx.level().registryAccess()
-            ).orElse(null);
-            if (serialized instanceof CompoundTag optTag && !optTag.isEmpty()) {
+            CompoundTag optTag = serializeDrawerOptions(drawerOptions, ctx.level().registryAccess());
+            if (optTag != null && !optTag.isEmpty()) {
                 payload.put(KEY_OPTIONS, optTag.copy());
                 summary.put("options", "configured");
             }
@@ -176,10 +174,8 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
             Object drawerOptions = ReflectiveBridge.invoke(be, "getDrawerOptions").orElse(null);
             if (drawerOptions != null) {
                 comparedAny = true;
-                Object curObj = ReflectiveBridge.invoke(
-                    drawerOptions, "serializeNBT", new Class<?>[]{net.minecraft.core.RegistryAccess.class}, ctx.level().registryAccess()
-                ).orElse(null);
-                if (curObj instanceof CompoundTag curTag && !curTag.equals(payload.getCompound(KEY_OPTIONS))) {
+                CompoundTag curTag = serializeDrawerOptions(drawerOptions, ctx.level().registryAccess());
+                if (curTag != null && !curTag.equals(payload.getCompound(KEY_OPTIONS))) {
                     changes.add(new ConfigDiff.DiffEntry("drawer_options", "current", "blueprint"));
                 }
             }
@@ -249,12 +245,9 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
             if (drawerOptions != null) {
                 comparedAny = true;
                 CompoundTag wantOpt = payload.getCompound(KEY_OPTIONS);
-                ReflectiveBridge.invoke(
-                    drawerOptions, "deserializeNBT",
-                    new Class<?>[]{net.minecraft.core.RegistryAccess.class, CompoundTag.class},
-                    ctx.level().registryAccess(), wantOpt
-                );
-                modified = true;
+                if (deserializeDrawerOptions(drawerOptions, wantOpt.copy(), ctx.level().registryAccess())) {
+                    modified = true;
+                }
             }
         }
         Object storageInv = getStorageUpgrades(be);
@@ -393,5 +386,39 @@ public final class FunctionalStorageAdapter implements IConfigAdapter {
             }
         }
         return acc;
+    }
+
+    private static @Nullable CompoundTag serializeDrawerOptions(
+        Object drawerOptions,
+        net.minecraft.core.RegistryAccess registries
+    ) {
+        Object res = ReflectiveBridge.invoke(drawerOptions, "serializeNBT").orElse(null);
+        if (res instanceof CompoundTag tag) {
+            return tag;
+        }
+        res = ReflectiveBridge.invoke(
+            drawerOptions, "serializeNBT", new Class<?>[]{net.minecraft.core.RegistryAccess.class}, registries
+        ).orElse(null);
+        return res instanceof CompoundTag tag ? tag : null;
+    }
+
+    private static boolean deserializeDrawerOptions(
+        Object drawerOptions,
+        CompoundTag tag,
+        net.minecraft.core.RegistryAccess registries
+    ) {
+        var m120 = ReflectiveBridge.findMethod(drawerOptions.getClass(), "deserializeNBT", CompoundTag.class);
+        if (m120.isPresent()) {
+            ReflectiveBridge.invokeMethod(m120.get(), drawerOptions, tag);
+            return true;
+        }
+        var m121 = ReflectiveBridge.findMethod(
+            drawerOptions.getClass(), "deserializeNBT", net.minecraft.core.RegistryAccess.class, CompoundTag.class
+        );
+        if (m121.isPresent()) {
+            ReflectiveBridge.invokeMethod(m121.get(), drawerOptions, registries, tag);
+            return true;
+        }
+        return false;
     }
 }
