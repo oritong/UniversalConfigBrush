@@ -30,6 +30,8 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -439,10 +441,10 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         if (target.direction() != null) {
             headTag.putString("dir", target.direction().getSerializedName());
         }
-        Object typeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
-        if (typeObj instanceof Enum<?> e) {
-            headTag.putString("type", e.name());
-            summary.put("mode", e.name().toLowerCase(Locale.ROOT));
+        String capturedType = readPipeEndpointName(be, target, conn);
+        if (capturedType != null && !capturedType.isEmpty()) {
+            headTag.putString("type", capturedType);
+            summary.put("mode", capturedType.toLowerCase(Locale.ROOT));
         }
 
         if (target.itemPipe()) {
@@ -1006,11 +1008,12 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         List<ConfigDiff.MissingConsumable> missing = new ArrayList<>();
 
         String wantType = wantHead.getString("type");
+        boolean endpointChanged = false;
         if (!wantType.isEmpty()) {
-            Object curTypeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
-            String curType = curTypeObj instanceof Enum<?> e ? e.name() : "";
+            String curType = readPipeEndpointName(be, target, conn);
             if (!wantType.equals(curType) && setPipeEndpoint(conn, wantType)) {
                 modified = true;
+                endpointChanged = true;
             }
         }
 
@@ -1095,8 +1098,10 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         if (!modified && missing.isEmpty()) {
             return ApplyResult.noChange("MI pipe head unchanged");
         }
-        ReflectiveBridge.invoke(be, "sync");
-        markDirtyAndSync(ctx);
+        if (endpointChanged) {
+            updateClientConnectionsMap(be, target.pipeType(), target.direction(), wantType);
+        }
+        syncPipeBlockEntity(ctx, be, endpointChanged);
         if (!missing.isEmpty()) {
             return ApplyResult.partial(previous, consumables.recordedDeltas(), missing, "Applied MI pipe head config (missing upgrades)");
         }
@@ -1217,12 +1222,131 @@ public final class ModernIndustrializationAdapter implements IConfigAdapter {
         return stack instanceof ItemStack s ? s.copy() : ItemStack.EMPTY;
     }
 
-    private static boolean setPipeEndpoint(Object conn, String typeName) {
+    private static @Nullable String readPipeEndpointName(BlockEntity be, ResolvedPipeTarget target, @Nullable Object conn) {
+        if (conn != null) {
+            Object typeObj = ReflectiveBridge.getField(conn, "type").orElse(null);
+            if (typeObj instanceof Enum<?> e) {
+                return e.name();
+            }
+        }
+        return readEndpointNameFromClientMap(be, target.pipeType(), target.direction());
+    }
+
+    private static @Nullable String readEndpointNameFromClientMap(
+        BlockEntity be,
+        @Nullable Object pipeType,
+        @Nullable Direction direction
+    ) {
+        if (pipeType == null || direction == null) {
+            return null;
+        }
+        Object mapObj = ReflectiveBridge.getField(be, "connections").orElse(null);
+        if (!(mapObj instanceof Map<?, ?> map)) {
+            return null;
+        }
+        Object endpoints = map.get(pipeType);
+        if (endpoints != null && endpoints.getClass().isArray()) {
+            int idx = direction.get3DDataValue();
+            if (idx >= 0 && idx < Array.getLength(endpoints)) {
+                Object val = Array.get(endpoints, idx);
+                if (val instanceof Enum<?> e) {
+                    return e.name();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Optional<Object> resolveEndpointEnum(Class<?> enumClass, String typeName) {
+        if (enumClass == null || !enumClass.isEnum() || typeName == null || typeName.isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<Object> exact = ReflectiveBridge.findEnumConstant(enumClass, typeName);
+        if (exact.isPresent()) {
+            return exact;
+        }
+        String upper = typeName.toUpperCase(Locale.ROOT);
+        String alias = switch (upper) {
+            case "INSERT" -> "BLOCK_IN";
+            case "EXTRACT" -> "BLOCK_OUT";
+            case "IN_OUT", "BOTH" -> "BLOCK_IN_OUT";
+            case "BLOCK_IN" -> "INSERT";
+            case "BLOCK_OUT" -> "EXTRACT";
+            case "BLOCK_IN_OUT" -> "IN_OUT";
+            default -> null;
+        };
+        if (alias != null) {
+            return ReflectiveBridge.findEnumConstant(enumClass, alias);
+        }
+        return Optional.empty();
+    }
+
+    static boolean setPipeEndpoint(Object conn, String typeName) {
+        if (conn == null || typeName == null || typeName.isEmpty()) {
+            return false;
+        }
+        // Prefer the actual runtime enum class of conn.type (avoids hardcoding package/class assumptions).
+        Optional<Field> fieldOpt = ReflectiveBridge.findField(conn.getClass(), "type");
+        if (fieldOpt.isPresent() && fieldOpt.get().getType().isEnum()) {
+            Optional<Object> enumVal = resolveEndpointEnum(fieldOpt.get().getType(), typeName);
+            if (enumVal.isPresent()) {
+                return ReflectiveBridge.setField(conn, "type", enumVal.get());
+            }
+        }
         Class<?> cls = ReflectiveBridge.findClass(CLS_PIPE_ENDPOINT).orElse(null);
-        if (cls == null) return false;
-        Optional<?> enumVal = ReflectiveBridge.findEnumConstant(cls, typeName);
-        if (enumVal.isEmpty()) return false;
+        if (cls == null) {
+            return false;
+        }
+        Optional<Object> enumVal = resolveEndpointEnum(cls, typeName);
+        if (enumVal.isEmpty()) {
+            return false;
+        }
         return ReflectiveBridge.setField(conn, "type", enumVal.get());
+    }
+
+    static boolean updateClientConnectionsMap(
+        Object be,
+        @Nullable Object pipeType,
+        @Nullable Direction direction,
+        @Nullable String typeName
+    ) {
+        if (be == null || pipeType == null || direction == null || typeName == null || typeName.isEmpty()) {
+            return false;
+        }
+        Object mapObj = ReflectiveBridge.getField(be, "connections").orElse(null);
+        if (!(mapObj instanceof Map<?, ?> map)) {
+            return false;
+        }
+        Object endpoints = map.get(pipeType);
+        if (endpoints == null || !endpoints.getClass().isArray()) {
+            return false;
+        }
+        int idx = direction.get3DDataValue();
+        if (idx < 0 || idx >= Array.getLength(endpoints)) {
+            return false;
+        }
+        Class<?> elemType = endpoints.getClass().getComponentType();
+        Optional<Object> enumVal = resolveEndpointEnum(elemType, typeName);
+        if (enumVal.isEmpty()) {
+            return false;
+        }
+        Array.set(endpoints, idx, enumVal.get());
+        return true;
+    }
+
+    private void syncPipeBlockEntity(BrushContext ctx, BlockEntity be, boolean endpointChanged) {
+        if (endpointChanged) {
+            // In MI PipeBlockEntity, onConnectionsChanged() rebuilds the synced connections map from nodes,
+            // clears cached partShapes, marks dirty, and triggers client sync + model data refresh.
+            ReflectiveBridge.invoke(be, "onConnectionsChanged");
+            ReflectiveBridge.setField(be, "partShapes", null);
+            ReflectiveBridge.invoke(be, "requestModelDataUpdate");
+        }
+        ReflectiveBridge.invoke(be, "sync");
+        markDirtyAndSync(ctx);
+        if (endpointChanged && !ctx.level().isClientSide()) {
+            ctx.level().updateNeighborsAt(ctx.pos(), ctx.state().getBlock());
+        }
     }
 
     private static int insertPipeUpgrade(Object conn, ItemStack stack) {
