@@ -856,7 +856,8 @@ public final class GtceuModernAdapter implements IConfigAdapter {
         if (coversReg == null) {
             return null;
         }
-        return ReflectiveBridge.invoke(coversReg, "get", new Class<?>[]{ResourceLocation.class}, defId).orElse(null);
+        Object def = ReflectiveBridge.invoke(coversReg, "get", new Class<?>[]{Object.class}, defId).orElse(null);
+        return def != null ? def : ReflectiveBridge.invokeAny(coversReg, "get", defId).orElse(null);
     }
 
     private static List<ConsumableRequirement> collectCoverRequirements(CompoundTag coversTag) {
