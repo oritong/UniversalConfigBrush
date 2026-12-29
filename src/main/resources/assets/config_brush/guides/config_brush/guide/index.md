@@ -9,26 +9,44 @@ item_ids:
 
 # Universal Config Brush
 
-<Row>
-  <ItemImage id="config_brush:universal_config_brush" scale="2" />
-</Row>
-
-The <ItemLink id="config_brush:universal_config_brush" /> copies and applies machine, pipe, and multipart configurations across vanilla and modded blocks, with live 3D previews, an 8-slot preset radial menu, anti-dupe consumable syncing, and unified undo.
-
-## Crafting
-
 <RecipeFor id="config_brush:universal_config_brush" />
 
-## Quick Start
+## Basic Controls
 
-1. **Copy**: Sneak + Right-Click a configured block, AE2 panel part, or MI pipe connection head.
-2. **Preview**: Aim at a target to see a color-coded outline and crosshair diff status.
-3. **Apply**: Right-Click to paste the active configuration onto compatible targets.
-4. **Clear**: Sneak + Right-Click air to clear the active configuration.
-5. **Undo**: Press <KeyBind id="key.config_brush.undo" /> (or `Ctrl + Z`) to revert the last stroke or box-select operation.
+| Input | Action |
+| --- | --- |
+| **Sneak + Right-Click Block** | Copy configuration |
+| **Right-Click Block** | Apply active configuration |
+| **Sneak + Right-Click Air** | Clear active configuration |
+| **Sneak + Left-Click** | Cycle painting mode |
+| **Hold <KeyBind id="key.config_brush.radial_menu" />** | Open 8-slot preset radial |
+| **Sneak + Scroll** | Cycle saved presets |
+| **<KeyBind id="key.config_brush.undo" />** | Undo last stroke |
 
-## Chapters
+> On multipart blocks (such as cable panels or stacked pipes), aim directly at the specific part to copy or apply it individually.
 
-- [Modes, Presets & Undo](modes_and_controls.md)
-- [Auto-Insert & Anti-Dupe](consumables_and_safety.md)
-- [Mod Compatibility](mod_compat.md)
+## Painting Modes
+
+**Sneak + Left-Click** while holding the <ItemLink id="config_brush:universal_config_brush" /> to cycle modes:
+
+- **Single**: Applies to one target per right-click.
+- **Drag Paint**: Hold Right-Click and sweep across targets; the entire stroke counts as one undo step.
+- **Box Select**: Right-Click two opposite corners to apply to all compatible blocks inside. Right-Click air or Sneak + Right-Click to cancel the first corner.
+
+## Preset Radial Menu
+
+Hold <KeyBind id="key.config_brush.radial_menu" /> and aim at a slot:
+
+- **Left-Click**: Save the active configuration into that slot.
+- **Right-Click**: Clear that slot.
+- **Release Key**: Load the highlighted preset.
+
+## Preview Outlines
+
+| Color | Status |
+| --- | --- |
+| <Color id="green">Green</Color> | Ready to apply |
+| <Color id="gray">Gray</Color> | Already matches active configuration |
+| <Color id="yellow">Yellow</Color> | Applies settings, but required items are missing from inventory |
+| <Color id="red">Red</Color> | Incompatible target |
+| <Color id="aqua">Aqua</Color> | Sneak copy preview showing the exact target to copy |

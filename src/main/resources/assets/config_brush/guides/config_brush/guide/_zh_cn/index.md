@@ -9,26 +9,44 @@ item_ids:
 
 # 通用配置刷
 
-<Row>
-  <ItemImage id="config_brush:universal_config_brush" scale="2" />
-</Row>
-
-<ItemLink id="config_brush:universal_config_brush" /> 用于在原版与各类科技、存储模组方块之间复制并批量应用配置，支持实时 3D 预览、8 槽预设轮盘、防刷物耗材自动装填以及统一撤回。
-
-## 合成配方
-
 <RecipeFor id="config_brush:universal_config_brush" />
 
-## 快速上手
+## 基础操作
 
-1. **吸取配置**：潜行 + 右键已配置好的机器、AE2 面板部件或格雷科技现代版（GTCEu）机器/舱室或管道。
-2. **实时预览**：手持已载入配置的刷子瞄准目标，即可看到对应颜色的紧致预览框与准星差异提示。
-3. **应用配置**：直接右键将当前配置刷到兼容目标上。
-4. **清空配置**：潜行 + 右键空气即可清空刷子当前持有的配置。
-5. **撤回操作**：按下 <KeyBind id="key.config_brush.undo" />（或 `Ctrl + Z`）可撤回上一次单次、拖刷或范围框选操作。
+| 操作 | 效果 |
+| --- | --- |
+| **潜行 + 右键方块** | 吸取配置 |
+| **右键方块** | 应用当前配置 |
+| **潜行 + 右键空气** | 清空当前配置 |
+| **潜行 + 左键** | 切换涂刷模式 |
+| **按住 <KeyBind id="key.config_brush.radial_menu" />** | 打开 8 槽预设轮盘 |
+| **潜行 + 滚轮** | 快速切换已保存的预设 |
+| **<KeyBind id="key.config_brush.undo" />** | 撤回上一次涂刷 |
 
-## 目录
+> 同一格内有多个部件（如线缆面板、堆叠管道）时，直接瞄准目标部件即可单独吸取或应用。
 
-- [模式、预设与撤回](modes_and_controls.md)
-- [耗材装填与防刷物机制](consumables_and_safety.md)
-- [模组兼容说明](mod_compat.md)
+## 涂刷模式
+
+手持 <ItemLink id="config_brush:universal_config_brush" /> 时 **潜行 + 左键** 循环切换：
+
+- **单个**：每右键一次应用一个目标。
+- **一直刷**：按住右键扫过多个目标连续应用，松手后整次涂刷合并为一次撤回。
+- **范围刷**：先后右键两个对角点，批量应用选区内的兼容方块；选定起点后右键空气或潜行右键可取消。
+
+## 预设轮盘
+
+按住 <KeyBind id="key.config_brush.radial_menu" /> 呼出轮盘并移动视角指向槽位：
+
+- **左键**：将当前配置存入该槽位。
+- **右键**：清空该槽位。
+- **松开按键**：载入指向槽位的配置。
+
+## 预览线框
+
+| 颜色 | 状态 |
+| --- | --- |
+| <Color id="green">绿色</Color> | 可应用 |
+| <Color id="gray">灰色</Color> | 配置已一致，无需改动 |
+| <Color id="yellow">黄色</Color> | 可应用基础设置，背包缺少所需配件 |
+| <Color id="red">红色</Color> | 目标不兼容 |
+| <Color id="aqua">青色</Color> | 潜行时的吸取预览，显示即将复制的目标 |
