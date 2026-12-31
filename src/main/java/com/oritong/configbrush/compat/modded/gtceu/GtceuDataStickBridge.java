@@ -155,13 +155,18 @@ public final class GtceuDataStickBridge {
         boolean isShift = context.isSecondaryUseActive() || player.isShiftKeyDown();
 
         InteractionResult result;
-        if (isShift) {
-            if (readResearchId(virtualStick) != null) {
-                return InteractionResult.sidedSuccess(level.isClientSide);
+        try {
+            player.setItemInHand(hand, virtualStick);
+            if (isShift) {
+                if (readResearchId(virtualStick) != null) {
+                    return InteractionResult.sidedSuccess(level.isClientSide);
+                }
+                result = invokeDataStickMethod(target.interactable, "onDataStickShiftUse", player, virtualStick);
+            } else {
+                result = invokeDataStickMethod(target.interactable, "onDataStickUse", player, virtualStick);
             }
-            result = invokeDataStickMethod(target.interactable, "onDataStickShiftUse", player, virtualStick);
-        } else {
-            result = invokeDataStickMethod(target.interactable, "onDataStickUse", player, virtualStick);
+        } finally {
+            player.setItemInHand(hand, brushStack);
         }
 
         if (result == null) {
@@ -184,6 +189,11 @@ public final class GtceuDataStickBridge {
                     .withBoxAnchorPos(Optional.empty()));
             }
             player.inventoryMenu.broadcastChanges();
+            if (isShift && !afterTag.isEmpty()) {
+                BrushNetwork.sendToPlayer(player, S2CBrushFeedbackPacket.singleBlock(
+                    BrushSoundCue.CAPTURE, 0, pos, CompatibilityStatus.COMPATIBLE, ""
+                ));
+            }
         }
         return result;
     }

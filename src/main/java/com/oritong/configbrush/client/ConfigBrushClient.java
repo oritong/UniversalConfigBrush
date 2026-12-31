@@ -20,6 +20,7 @@ import net.minecraftforge.client.event.RegisterGuiOverlaysEvent;
 import net.minecraftforge.client.event.RegisterItemDecorationsEvent;
 import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
 
@@ -52,7 +53,7 @@ public final class ConfigBrushClient {
         IEventBus gameBus = MinecraftForge.EVENT_BUS;
         gameBus.addListener(BrushClientInputHandler::onClientTick);
         gameBus.addListener(BrushClientInputHandler::onKeyInput);
-        gameBus.addListener(BrushClientInputHandler::onMouseButtonPre);
+        gameBus.addListener(EventPriority.HIGH, true, BrushClientInputHandler::onMouseButtonPre);
         gameBus.addListener(BrushClientInputHandler::onMouseScroll);
         gameBus.addListener(BrushClientInputHandler::onInteractionKeyTriggered);
         gameBus.addListener(WorldPreviewRenderer::onRenderLevelStage);

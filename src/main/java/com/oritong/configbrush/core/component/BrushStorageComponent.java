@@ -2,6 +2,7 @@ package com.oritong.configbrush.core.component;
 
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
+import com.oritong.configbrush.ConfigBrushMod;
 import com.oritong.configbrush.api.BrushConfigData;
 import com.oritong.configbrush.api.BrushMode;
 import net.minecraft.core.BlockPos;
@@ -287,7 +288,9 @@ public record BrushStorageComponent(
 
     public CompoundTag toTag() {
         return CODEC.encodeStart(NbtOps.INSTANCE, this)
-            .result()
+            .resultOrPartial(err -> ConfigBrushMod.LOGGER.error(
+                "BrushStorageComponent.toTag() CODEC encode error: {}", err
+            ))
             .filter(tag -> tag instanceof CompoundTag)
             .map(tag -> (CompoundTag) tag)
             .orElseGet(CompoundTag::new);
@@ -298,7 +301,9 @@ public record BrushStorageComponent(
             return EMPTY;
         }
         return CODEC.parse(NbtOps.INSTANCE, tag)
-            .result()
+            .resultOrPartial(err -> ConfigBrushMod.LOGGER.error(
+                "BrushStorageComponent.fromTag() CODEC decode error: {}", err
+            ))
             .orElse(EMPTY);
     }
 

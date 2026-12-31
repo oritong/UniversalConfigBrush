@@ -13,13 +13,15 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
+import org.lwjgl.glfw.GLFW;
 
 import java.util.Arrays;
 
 /**
  * State and polar anti-drift input controller for the pointerless Left-Alt radial preset menu.
  * Does NOT open a {@link net.minecraft.client.gui.screens.Screen}: cursor stays hidden,
- * WASD movement remains live, and camera turn is intercepted by {@code MouseHandlerMixin}.
+ * WASD movement remains live, and camera turn is intercepted by {@code MouseHandlerMixin}
+ * (with a raw GLFW cursor polling fallback if another mod bypasses {@code MouseHandler}).
  */
 public final class RadialMenuController {
     public static final int SLOT_COUNT = BrushStorageComponent.PRESET_COUNT;
@@ -38,6 +40,14 @@ public final class RadialMenuController {
     private static InteractionHand activeHand = InteractionHand.MAIN_HAND;
     private static double vx = 0.0D;
     private static double vy = 0.0D;
+
+    // Fallback GLFW cursor tracking in case another mod or environment bypasses MouseHandlerMixin
+    private static boolean receivedMixinMove = false;
+    private static boolean hasLastPollPos = false;
+    private static double lastPollX = 0.0D;
+    private static double lastPollY = 0.0D;
+    private static final double[] CURSOR_X_BUF = new double[1];
+    private static final double[] CURSOR_Y_BUF = new double[1];
 
     private static float openProgress = 0.0F;
     private static final float[] cardScales = new float[SLOT_COUNT];
@@ -93,6 +103,41 @@ public final class RadialMenuController {
 
     /**
      * Called from {@code MouseHandlerMixin} while {@link #isOpen()} is true.
+     */
+    public static void onMixinMouseDelta(double dx, double dy) {
+        receivedMixinMove = true;
+        hasLastPollPos = false;
+        onMouseDelta(dx, dy);
+    }
+
+    /**
+     * Fallback cursor poller called each render frame when {@code MouseHandlerMixin} has not
+     * delivered mouse deltas during the current radial open session.
+     */
+    public static void pollCursorFallback(Minecraft mc) {
+        if (!open || receivedMixinMove || mc.screen != null || !mc.isWindowActive()) {
+            return;
+        }
+        long window = mc.getWindow().getWindow();
+        GLFW.glfwGetCursorPos(window, CURSOR_X_BUF, CURSOR_Y_BUF);
+        double curX = CURSOR_X_BUF[0];
+        double curY = CURSOR_Y_BUF[0];
+        if (!hasLastPollPos) {
+            lastPollX = curX;
+            lastPollY = curY;
+            hasLastPollPos = true;
+            return;
+        }
+        double dx = curX - lastPollX;
+        double dy = curY - lastPollY;
+        lastPollX = curX;
+        lastPollY = curY;
+        if (dx != 0.0D || dy != 0.0D) {
+            onMouseDelta(dx, dy);
+        }
+    }
+
+    /**
      * Uses clamped polar coordinates to prevent mouse drift when changing direction.
      */
     public static void onMouseDelta(double dx, double dy) {
@@ -199,18 +244,28 @@ public final class RadialMenuController {
         if (!open && wantOpen) {
             open = true;
             suppressSelectOnClose = false;
+            receivedMixinMove = false;
+            hasLastPollPos = false;
             activeHand = heldHand;
             ItemStack brushStack = mc.player.getItemInHand(heldHand);
             BrushStorageComponent storage = BrushComponents.get(brushStack);
             selectedSlot = storage.selectedPresetIndex();
             vx = 0.0D;
             vy = 0.0D;
+            long window = mc.getWindow().getWindow();
+            GLFW.glfwGetCursorPos(window, CURSOR_X_BUF, CURSOR_Y_BUF);
+            lastPollX = CURSOR_X_BUF[0];
+            lastPollY = CURSOR_Y_BUF[0];
+            hasLastPollPos = true;
             DragPaintClientController.cancelActiveStroke();
+            ensureCursorHidden(mc);
             playOpenSound();
         } else if (open && !wantOpen) {
             open = false;
             boolean shouldSelect = !suppressSelectOnClose;
             suppressSelectOnClose = false;
+            receivedMixinMove = false;
+            hasLastPollPos = false;
             vx = 0.0D;
             vy = 0.0D;
             if (shouldSelect && inWorld && heldHand != null) {
@@ -222,6 +277,7 @@ public final class RadialMenuController {
             }
         } else if (open && heldHand != null) {
             activeHand = heldHand;
+            ensureCursorHidden(mc);
         }
     }
 
@@ -250,11 +306,26 @@ public final class RadialMenuController {
     public static void forceClose() {
         open = false;
         suppressSelectOnClose = false;
+        receivedMixinMove = false;
+        hasLastPollPos = false;
         vx = 0.0D;
         vy = 0.0D;
         openProgress = 0.0F;
         Arrays.fill(cardScales, NORMAL_SCALE);
         Arrays.fill(cardOffsets, 0.0F);
+    }
+
+    private static void ensureCursorHidden(Minecraft mc) {
+        if (mc.screen != null || !mc.isWindowActive()) {
+            return;
+        }
+        if (!mc.mouseHandler.isMouseGrabbed()) {
+            mc.mouseHandler.grabMouse();
+        }
+        long window = mc.getWindow().getWindow();
+        if (GLFW.glfwGetInputMode(window, GLFW.GLFW_CURSOR) != GLFW.GLFW_CURSOR_DISABLED) {
+            GLFW.glfwSetInputMode(window, GLFW.GLFW_CURSOR, GLFW.GLFW_CURSOR_DISABLED);
+        }
     }
 
     private static void playSectorTickSound(int sector) {

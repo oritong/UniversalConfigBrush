@@ -40,6 +40,11 @@ public class UniversalConfigBrushItem extends Item {
     }
 
     @Override
+    public boolean shouldCauseReequipAnimation(ItemStack oldStack, ItemStack newStack, boolean slotChanged) {
+        return slotChanged || oldStack.getItem() != newStack.getItem();
+    }
+
+    @Override
     public boolean isEnchantable(ItemStack stack) {
         return false;
     }
