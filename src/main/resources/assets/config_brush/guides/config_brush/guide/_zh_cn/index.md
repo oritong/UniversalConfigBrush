@@ -1,13 +1,13 @@
 ---
 navigation:
-  title: 通用配置刷
+  title: 通用配置刷/格式刷
   icon: universal_config_brush
   position: 0
 item_ids:
   - config_brush:universal_config_brush
 ---
 
-# 通用配置刷
+# 通用配置刷/格式刷
 
 <RecipeFor id="config_brush:universal_config_brush" />
 

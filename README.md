@@ -12,7 +12,7 @@
 
 ## 中文说明
 
-**通用配置刷（Universal Config Brush）** 是面向 Minecraft `1.20.1`（Forge）科技与自动化模组环境的通用机器配置复制工具，基于 [Choco Mocha Core](https://github.com/oritong/ChocoMochaCore) 开发。支持单点涂抹、按住连刷、3D 范围框选、左 Alt 无指针旋转预设轮盘、实体升级卡/覆盖板/插件/磁盘/染料防刷扣退事务、统一 `Ctrl+Z` 撤回，以及数据包 JSON 白名单热重载。
+**通用配置刷/格式刷（Universal Config Brush）** 是面向 Minecraft `1.20.1`（Forge）科技与自动化模组环境的通用机器配置复制工具，基于 [Choco Mocha Core](https://github.com/oritong/ChocoMochaCore) 开发。支持单点涂抹、按住连刷、3D 范围框选、左 Alt 无指针旋转预设轮盘、实体升级卡/覆盖板/插件/磁盘/染料防刷扣退事务、统一 `Ctrl+Z` 撤回，以及数据包 JSON 白名单热重载。
 
 - **Mod ID**: `config_brush`
 - **包名**: `com.oritong.configbrush`
