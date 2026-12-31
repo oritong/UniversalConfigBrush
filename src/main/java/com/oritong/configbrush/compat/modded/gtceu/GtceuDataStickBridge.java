@@ -1,8 +1,11 @@
 package com.oritong.configbrush.compat.modded.gtceu;
 
+import com.oritong.configbrush.api.BrushConfigData;
 import com.oritong.configbrush.api.BrushSoundCue;
 import com.oritong.configbrush.api.CompatibilityStatus;
 import com.oritong.configbrush.compat.modded.util.ReflectiveBridge;
+import com.oritong.configbrush.core.component.BrushComponents;
+import com.oritong.configbrush.core.component.BrushStorageComponent;
 import com.oritong.configbrush.core.security.BrushPermissionGuard;
 import com.oritong.configbrush.network.BrushNetwork;
 import com.oritong.configbrush.network.S2CBrushFeedbackPacket;
@@ -22,9 +25,14 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Pure soft-dependency bridge enabling the Universal Config Brush to act as a native
@@ -40,11 +48,15 @@ import java.util.Objects;
  *   <li>{@code WirelessTransmitterCover} (target coordinate/face/dim binding)</li>
  * </ul>
  *
- * <p>The virtual Data Stick NBT is stored inside the brush's ItemStack tag under
- * {@link #NBT_KEY_DATA_STICK} so it never overwrites regular brush configs or the 8 preset slots.
+ * <p>The virtual Data Stick NBT is wrapped in {@link BrushConfigData} and stored in the brush's
+ * {@link BrushStorageComponent#activeConfig()} so it can be saved to and loaded from the 8-slot
+ * radial preset wheel just like regular configs and AE2 P2P memory card bindings. Legacy root
+ * {@link #NBT_KEY_DATA_STICK} tags are still read for backwards compatibility.
  */
 public final class GtceuDataStickBridge {
     public static final String NBT_KEY_DATA_STICK = "config_brush_gtceu_data_stick";
+    public static final String KEY_DATA_STICK = "gtceu_data_stick";
+    public static final String KEY_DATA_STICK_TARGET = "gtceu_data_stick_target";
 
     private static final ResourceLocation DATA_STICK_ID = new ResourceLocation("gtceu", "data_stick");
     private static final String CLS_DATA_STICK_INTERACTABLE =
@@ -74,10 +86,23 @@ public final class GtceuDataStickBridge {
         return resolveInteractable(level, pos, face) != null;
     }
 
+    public static boolean isDataStickPayload(@Nullable BrushConfigData data) {
+        return data != null
+            && GtceuModernAdapter.ID.equals(data.adapterId())
+            && data.virtualPayload().contains(KEY_DATA_STICK, Tag.TAG_COMPOUND);
+    }
+
     /**
      * Checks whether the player has an active virtual GTCEu Data Stick payload saved on the brush.
      */
     public static boolean hasStoredDataStick(ItemStack brushStack) {
+        if (brushStack == null || brushStack.isEmpty()) {
+            return false;
+        }
+        BrushStorageComponent storage = BrushComponents.get(brushStack);
+        if (storage.activeConfig().filter(GtceuDataStickBridge::isDataStickPayload).isPresent()) {
+            return true;
+        }
         CompoundTag root = brushStack.getTag();
         return root != null && root.contains(NBT_KEY_DATA_STICK, Tag.TAG_COMPOUND)
             && !root.getCompound(NBT_KEY_DATA_STICK).isEmpty();
@@ -144,11 +169,49 @@ public final class GtceuDataStickBridge {
         }
 
         CompoundTag afterTag = virtualStick.getTag() == null ? new CompoundTag() : virtualStick.getTag().copy();
-        if (!Objects.equals(beforeTag, afterTag)) {
-            saveVirtualDataStick(brushStack, afterTag);
+        boolean tagChanged = !Objects.equals(beforeTag, afterTag);
+        if (tagChanged || (isShift && !afterTag.isEmpty())) {
+            clearLegacyRootTag(brushStack);
+            if (afterTag.isEmpty()) {
+                BrushComponents.update(brushStack, current -> current
+                    .withActiveConfig(Optional.empty())
+                    .withBoxAnchorPos(Optional.empty()));
+            } else {
+                BlockState blockState = level.getBlockState(pos);
+                BrushConfigData dsConfig = buildDataStickConfigData(blockState, afterTag);
+                BrushComponents.update(brushStack, current -> current
+                    .withActiveConfig(Optional.of(dsConfig))
+                    .withBoxAnchorPos(Optional.empty()));
+            }
             player.inventoryMenu.broadcastChanges();
         }
         return result;
+    }
+
+    private static BrushConfigData buildDataStickConfigData(BlockState state, CompoundTag encodedStickTag) {
+        ResourceLocation blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        String displayName = state.getBlock().getName().getString();
+        if (displayName == null || displayName.isBlank()) {
+            displayName = blockId.getPath();
+        }
+
+        CompoundTag payload = new CompoundTag();
+        payload.put(KEY_DATA_STICK, encodedStickTag.copy());
+        payload.putString(KEY_DATA_STICK_TARGET, displayName);
+
+        Map<String, String> summary = new LinkedHashMap<>();
+        summary.put("mode", "data_stick");
+        summary.put("target", displayName);
+
+        return new BrushConfigData(
+            BrushConfigData.CURRENT_SCHEMA_VERSION,
+            GtceuModernAdapter.ID,
+            blockId,
+            displayName,
+            payload,
+            List.of(),
+            summary
+        );
     }
 
     private static @Nullable Target resolveInteractable(Level level, BlockPos pos, @Nullable Direction face) {
@@ -244,6 +307,17 @@ public final class GtceuDataStickBridge {
         }
         Item dataStickItem = BuiltInRegistries.ITEM.get(DATA_STICK_ID);
         ItemStack stick = new ItemStack(dataStickItem, 1);
+
+        BrushStorageComponent storage = BrushComponents.get(brushStack);
+        if (storage.activeConfig().isPresent() && isDataStickPayload(storage.activeConfig().get())) {
+            CompoundTag stored = storage.activeConfig().get().virtualPayload().getCompound(KEY_DATA_STICK);
+            if (!stored.isEmpty()) {
+                stick.setTag(stored.copy());
+                return stick;
+            }
+        }
+
+        // Backwards-compatible fallback for brushes saved prior to preset integration.
         CompoundTag root = brushStack.getTag();
         if (root != null && root.contains(NBT_KEY_DATA_STICK, Tag.TAG_COMPOUND)) {
             CompoundTag stored = root.getCompound(NBT_KEY_DATA_STICK);
@@ -254,14 +328,10 @@ public final class GtceuDataStickBridge {
         return stick;
     }
 
-    private static void saveVirtualDataStick(ItemStack brushStack, CompoundTag tag) {
-        if (tag == null || tag.isEmpty()) {
-            CompoundTag root = brushStack.getTag();
-            if (root != null) {
-                root.remove(NBT_KEY_DATA_STICK);
-            }
-        } else {
-            brushStack.getOrCreateTag().put(NBT_KEY_DATA_STICK, tag.copy());
+    private static void clearLegacyRootTag(ItemStack brushStack) {
+        CompoundTag root = brushStack.getTag();
+        if (root != null) {
+            root.remove(NBT_KEY_DATA_STICK);
         }
     }
 

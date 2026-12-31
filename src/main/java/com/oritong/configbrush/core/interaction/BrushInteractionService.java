@@ -279,6 +279,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
                 UndoService.pushBrushState(player, hand, current, "save_preset_" + slot);
                 BrushStorageComponent next = current.saveActiveToPreset(slot);
                 BrushComponents.set(stack, next);
+                player.inventoryMenu.broadcastChanges();
                 sendFeedback(player, S2CBrushFeedbackPacket.simple(
                     BrushSoundCue.PRESET_SAVE,
                     "message.config_brush.preset_saved",
@@ -292,6 +293,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
                 }
                 BrushStorageComponent next = current.deletePreset(slot);
                 BrushComponents.set(stack, next);
+                player.inventoryMenu.broadcastChanges();
                 sendFeedback(player, S2CBrushFeedbackPacket.simple(
                     BrushSoundCue.PRESET_DELETE,
                     "message.config_brush.preset_deleted",
@@ -325,6 +327,7 @@ public final class BrushInteractionService implements BrushNetwork.ServerPacketH
         int slot = BrushStorageComponent.normalizeSlot(rawSlot);
         BrushStorageComponent next = current.loadPresetToActive(slot);
         BrushComponents.set(stack, next);
+        player.inventoryMenu.broadcastChanges();
         if (next.hasActiveConfig()) {
             sendFeedback(player, S2CBrushFeedbackPacket.simple(
                 BrushSoundCue.PRESET_SWITCH,

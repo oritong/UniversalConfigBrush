@@ -79,7 +79,6 @@ public final class RadialMenuHudLayer {
         int guiWidth = guiGraphics.guiWidth();
         int guiHeight = guiGraphics.guiHeight();
         int cx = guiWidth / 2;
-        int cy = guiHeight / 2;
         int selectedSlot = RadialMenuController.getSelectedSlot();
         int activeRgb = SLOT_COLORS[selectedSlot];
 
@@ -90,12 +89,22 @@ public final class RadialMenuHudLayer {
             return;
         }
         float popScale = openProgress >= 0.999F ? 1.0F : (0.86F + 0.14F * ease);
-        float fitScale = Math.min(1.0F, Math.min((guiHeight - 36.0F) / 276.0F, (guiWidth - 36.0F) / 310.0F));
-        float wheelScale = popScale * Math.max(0.65F, fitScale);
+        // Reserve bottom clearance so the wheel and hint bar never collide with the hotbar/status bars.
+        float safeBottomMargin = 54.0F;
+        float availableH = Math.max(140.0F, guiHeight - safeBottomMargin - 12.0F);
+        float fitScale = Math.min(1.0F, Math.min(availableH / 274.0F, (guiWidth - 36.0F) / 310.0F));
+        float wheelScale = popScale * Math.max(0.55F, fitScale);
+
+        int safeBottom = Math.max(96, guiHeight - Math.round(safeBottomMargin));
+        int idealCy = guiHeight / 2;
+        int maxCy = Math.round(safeBottom - 150.0F * wheelScale);
+        int minCy = Math.round(10.0F + 122.0F * wheelScale);
+        int cy = Math.max(minCy, Math.min(idealCy, maxCy));
 
         PoseStack pose = guiGraphics.pose();
         pose.pushPose();
-        pose.translate(cx, cy, 0.0F);
+        // Elevate Z above vanilla hotbar 3D item rendering (Z ~ 150-200).
+        pose.translate(cx, cy, 300.0F);
         if (Math.abs(wheelScale - 1.0F) > 0.001F) {
             pose.scale(wheelScale, wheelScale, 1.0F);
         }
@@ -271,12 +280,16 @@ public final class RadialMenuHudLayer {
         int pillW = textW + 14;
         int pillH = 14;
         int desiredY = Math.round(cy + (BASE_ORBIT_RADIUS + CARD_H * 0.65F + 14.0F) * wheelScale);
-        int y = Math.min(desiredY, guiHeight - pillH - 6);
+        int y = Math.min(desiredY, Math.max(8, guiHeight - pillH - 48));
         int x = cx - pillW / 2;
 
-        guiGraphics.fill(x, y, x + pillW, y + pillH, withAlpha(0x0E121A, (int) (195 * ease)));
-        guiGraphics.renderOutline(x, y, pillW, pillH, withAlpha(0xFFFFFF, (int) (42 * ease)));
+        PoseStack pose = guiGraphics.pose();
+        pose.pushPose();
+        pose.translate(0.0F, 0.0F, 320.0F);
+        guiGraphics.fill(x, y, x + pillW, y + pillH, withAlpha(0x0E121A, (int) (215 * ease)));
+        guiGraphics.renderOutline(x, y, pillW, pillH, withAlpha(0xFFFFFF, (int) (48 * ease)));
         guiGraphics.drawString(font, fullLine, x + 7, y + 3, withAlpha(0xD8DFEC, (int) (245 * ease)), false);
+        pose.popPose();
     }
 
     /**

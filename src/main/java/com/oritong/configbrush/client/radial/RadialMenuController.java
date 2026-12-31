@@ -156,6 +156,7 @@ public final class RadialMenuController {
             return;
         }
         activeHand = hand;
+        suppressSelectOnClose = true;
         BrushNetwork.sendToServer(C2SBrushActionPacket.forSlot(
             C2SBrushActionPacket.Action.SAVE_PRESET,
             activeHand,
@@ -177,6 +178,7 @@ public final class RadialMenuController {
             return;
         }
         activeHand = hand;
+        suppressSelectOnClose = true;
         BrushNetwork.sendToServer(C2SBrushActionPacket.forSlot(
             C2SBrushActionPacket.Action.DELETE_PRESET,
             activeHand,
