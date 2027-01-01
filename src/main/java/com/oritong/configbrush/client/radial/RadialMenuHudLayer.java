@@ -19,12 +19,14 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.item.ItemStack;
 import org.joml.Matrix4f;
+import org.lwjgl.opengl.GL11;
 
 import java.util.Optional;
 
 /**
  * HUD layer rendering the Left-Alt 8-slot radial preset wheel.
- * Draws the current 16x16 frame from each 16x128 sprite strip at 3x (48x48) nearest-neighbor scale.
+ * Stays centered on the screen crosshair and uniformly scales the entire wheel + hint bar down
+ * when the window/GUI height is tight so it never collides with the hotbar or status bars.
  */
 public final class RadialMenuHudLayer {
     public static final int[] SLOT_COLORS = {
@@ -46,6 +48,14 @@ public final class RadialMenuHudLayer {
     private static final float BASE_ORBIT_RADIUS = 100.0F;
     private static final int CARD_W = 64;
     private static final int CARD_H = 32;
+
+    // Geometry extents from center (cx, cy) at scale = 1.0 (including selected card pop-out and bottom hint pill)
+    private static final float TOP_EXTENT = 130.0F;
+    private static final float BOTTOM_EXTENT = 152.0F;
+    private static final float HALF_WIDTH_EXTENT = 152.0F;
+    // Clearance reserved at the bottom for vanilla hotbar (22px) + health/armor/food/XP bars (~49px)
+    private static final float BOTTOM_SAFE_MARGIN = 56.0F;
+    private static final float HINT_OFFSET_Y = BASE_ORBIT_RADIUS + CARD_H * 0.65F + 14.0F;
 
     static {
         for (int i = 0; i < RadialMenuController.SLOT_COUNT; i++) {
@@ -90,12 +100,25 @@ public final class RadialMenuHudLayer {
             return;
         }
         float popScale = openProgress >= 0.999F ? 1.0F : (0.86F + 0.14F * ease);
-        float fitScale = Math.min(1.0F, Math.min((guiHeight - 36.0F) / 276.0F, (guiWidth - 36.0F) / 310.0F));
-        float wheelScale = popScale * Math.max(0.65F, fitScale);
+
+        // Keep wheel centered at (cx, cy) and uniformly shrink the entire radial GUI if the window is tight.
+        float availBottom = Math.max(48.0F, (guiHeight * 0.5F) - BOTTOM_SAFE_MARGIN);
+        float availTop = Math.max(48.0F, (guiHeight * 0.5F) - 8.0F);
+        float availHalfW = Math.max(64.0F, (guiWidth * 0.5F) - 12.0F);
+        float fitScale = Mth.clamp(
+            Math.min(1.0F, Math.min(availBottom / BOTTOM_EXTENT, Math.min(availTop / TOP_EXTENT, availHalfW / HALF_WIDTH_EXTENT))),
+            0.45F,
+            1.0F
+        );
+        float wheelScale = popScale * fitScale;
+
+        // Flush prior HUD overlays and clear depth buffer so hotbar 3D items can never depth-occlude the wheel or text.
+        guiGraphics.flush();
+        RenderSystem.clear(GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
         PoseStack pose = guiGraphics.pose();
         pose.pushPose();
-        pose.translate(cx, cy, 0.0F);
+        pose.translate(cx, cy, 600.0F);
         if (Math.abs(wheelScale - 1.0F) > 0.001F) {
             pose.scale(wheelScale, wheelScale, 1.0F);
         }
@@ -152,12 +175,12 @@ public final class RadialMenuHudLayer {
         }
         renderSlotCard(guiGraphics, font, storage, selectedSlot, true, ease);
 
-        pose.popPose();
-
-        // 4. Bottom hint strip (positioned cleanly below wheel, clamped inside viewport)
+        // 4. Bottom hint strip rendered inside the same centered & uniformly scaled pose
         if (ease > 0.2F) {
-            renderHintBar(guiGraphics, font, storage, cx, cy, wheelScale, guiHeight, ease);
+            renderHintBar(guiGraphics, font, storage, guiWidth, wheelScale, ease);
         }
+
+        pose.popPose();
     }
 
     private static void renderSlotCard(
@@ -202,16 +225,32 @@ public final class RadialMenuHudLayer {
             withAlpha(accentRgb, (int) ((selected ? 255 : 175) * ease))
         );
 
+        Optional<BrushConfigData> presetOpt = storage.presetAt(slot);
+        int textStartX = -halfW + 6;
+        if (presetOpt.isPresent()) {
+            ItemStack iconStack = BrushItemDecorator.resolveIconStack(presetOpt.get().sourceBlockId());
+            if (!iconStack.isEmpty()) {
+                pose.pushPose();
+                pose.translate(-halfW + 12.0F, -halfH + 8.0F, 0.0F);
+                pose.scale(0.875F, 0.875F, 1.0F);
+                guiGraphics.renderFakeItem(iconStack, 0, 0);
+                pose.popPose();
+                textStartX = -halfW + 28;
+            }
+        }
+
+        // Lift all card text cleanly above 3D fake item depth (+150)
+        pose.pushPose();
+        pose.translate(0.0F, 0.0F, 200.0F);
+
         // Slot index badge ("1".."8")
         String slotNum = String.valueOf(slot + 1);
         int textAlpha = Math.max(8, (int) (255 * ease));
         int numColor = withAlpha(selected ? accentRgb : blendWhite(accentRgb, 0.35F), textAlpha);
         guiGraphics.drawString(font, slotNum, -halfW + 5, -halfH + 3, numColor, false);
 
-        Optional<BrushConfigData> presetOpt = storage.presetAt(slot);
         if (presetOpt.isPresent()) {
             BrushConfigData data = presetOpt.get();
-            ItemStack iconStack = BrushItemDecorator.resolveIconStack(data.sourceBlockId());
 
             // Consumable count badge ("xN") at top-right if present
             int consumables = data.totalConsumableCount();
@@ -224,17 +263,6 @@ public final class RadialMenuHudLayer {
                 pose.scale(badgeScale, badgeScale, 1.0F);
                 guiGraphics.drawString(font, badge, 0, 0, withAlpha(0xFFC857, textAlpha), false);
                 pose.popPose();
-            }
-
-            // Source block 16x16 icon
-            int textStartX = -halfW + 6;
-            if (!iconStack.isEmpty()) {
-                pose.pushPose();
-                pose.translate(-halfW + 12.0F, -halfH + 8.0F, 0.0F);
-                pose.scale(0.875F, 0.875F, 1.0F);
-                guiGraphics.renderFakeItem(iconStack, 0, 0);
-                pose.popPose();
-                textStartX = -halfW + 28;
             }
 
             // Truncated short display label
@@ -251,16 +279,15 @@ public final class RadialMenuHudLayer {
         }
 
         pose.popPose();
+        pose.popPose();
     }
 
     private static void renderHintBar(
         GuiGraphics guiGraphics,
         Font font,
         BrushStorageComponent storage,
-        int cx,
-        int cy,
+        int guiWidth,
         float wheelScale,
-        int guiHeight,
         float ease
     ) {
         Component hint = Component.translatable("hud.config_brush.radial.hint");
@@ -270,13 +297,25 @@ public final class RadialMenuHudLayer {
         int textW = font.width(fullLine);
         int pillW = textW + 14;
         int pillH = 14;
-        int desiredY = Math.round(cy + (BASE_ORBIT_RADIUS + CARD_H * 0.65F + 14.0F) * wheelScale);
-        int y = Math.min(desiredY, guiHeight - pillH - 6);
-        int x = cx - pillW / 2;
 
-        guiGraphics.fill(x, y, x + pillW, y + pillH, withAlpha(0x0E121A, (int) (195 * ease)));
-        guiGraphics.renderOutline(x, y, pillW, pillH, withAlpha(0xFFFFFF, (int) (42 * ease)));
+        // If the hint pill is wider than the viewport at current wheelScale, shrink it slightly to stay inside screen bounds.
+        float maxLocalWidth = Math.max(120.0F, (guiWidth - 16.0F) / Math.max(0.45F, wheelScale));
+        float hintScale = pillW > maxLocalWidth ? (maxLocalWidth / pillW) : 1.0F;
+
+        int x = -pillW / 2;
+        int y = 0;
+
+        PoseStack pose = guiGraphics.pose();
+        pose.pushPose();
+        pose.translate(0.0F, HINT_OFFSET_Y, 220.0F);
+        if (hintScale < 0.999F) {
+            pose.scale(hintScale, hintScale, 1.0F);
+        }
+        guiGraphics.fill(x, y, x + pillW, y + pillH, withAlpha(0x0E121A, (int) (215 * ease)));
+        guiGraphics.renderOutline(x, y, pillW, pillH, withAlpha(0xFFFFFF, (int) (48 * ease)));
+        pose.translate(0.0F, 0.0F, 5.0F);
         guiGraphics.drawString(font, fullLine, x + 7, y + 3, withAlpha(0xD8DFEC, (int) (245 * ease)), false);
+        pose.popPose();
     }
 
     /**

@@ -87,8 +87,7 @@ public final class ConfigBrushClient {
             ConfigBrushMod.id("crosshair_diff"),
             CrosshairDiffHudLayer::render
         );
-        event.registerAbove(
-            VanillaGuiLayers.CROSSHAIR,
+        event.registerAboveAll(
             ConfigBrushMod.id("radial_menu"),
             RadialMenuHudLayer::render
         );
